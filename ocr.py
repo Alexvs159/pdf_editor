@@ -4,15 +4,31 @@
 Геометрия принадлежит локальному анализу растра (vision-LLM ненадёжно
 отдаёт координаты); LLM только читает текст кропа. Модуль слоя модели:
 без Qt, без обращения к бизнес-логике документа.
+
+Транспорт: HTTPS обязателен для удалённых URL (plain HTTP — только
+loopback); Authorization не передаётся при редиректе на другой origin,
+HTTPS→HTTP-редиректы запрещены; чтение ответа ограничено (Content-Length
++ потолок размера + wall-clock дедлайн поверх socket timeout); ретраи —
+только временные сетевые сбои и статусы 408/429/5xx с ограниченным
+backoff и capped Retry-After; отмена кооперативная (cancel_event).
 """
 
 from __future__ import annotations
 
 import base64
+import concurrent.futures
+import datetime
+import email.utils
+import http.client
+import ipaddress
 import json
 import os
 import re
+import ssl
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -22,7 +38,17 @@ import pymupdf
 
 from document import OcrBlock
 
-_TIMEOUT = 60  # сек на запрос; кропы небольшие, но Ollama отвечает медленно
+# --- Транспорт: лимиты и ретраи (переменные — для тестов; stdlib-only) ---
+_REQUEST_TIMEOUT = 60.0          # socket timeout на одну операцию (connect/read)
+_TOTAL_DEADLINE = 120.0          # wall-clock дедлайн на все попытки одного кропа
+_MAX_ATTEMPTS = 3                # попыток на кроп (включая первую)
+_BACKOFF_BASE = 0.25             # экспоненциальный backoff: base * 2^(n-1)
+_BACKOFF_CAP = 2.0
+_RETRY_AFTER_CAP = 5.0           # Retry-After сервера уважаем, но не дольше
+_MAX_BODY = 8 * 1024 * 1024      # потолок размера успешного ответа
+_MAX_ERROR_BODY = 4 * 1024       # потолок чтения тела HTTP-ошибки
+_CHUNK = 64 * 1024               # кусок чтения ответа
+_POLL = 0.05                     # интервал проверки отмены между future
 
 
 @dataclass(frozen=True)
@@ -50,6 +76,98 @@ class OcrError(Exception):
     pass
 
 
+class OcrCancelled(OcrError):
+    """Кооперативная отмена (cancel_event GUI или прерывание после сбоя)."""
+
+
+# --- URL-политика ------------------------------------------------------------
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_url(url: str) -> str:
+    """Базовый URL API → валидированный URL без завершающего «/».
+
+    Политика: HTTPS обязателен для всех удалённых адресов; plain HTTP —
+    только для loopback (localhost, 127.0.0.0/8, ::1), чтобы локальные
+    Ollama/LM Studio работали без TLS."""
+    if not isinstance(url, str) or not url.strip():
+        raise OcrError("не задан base_url OCR")
+    u = url.strip()
+    try:
+        parts = urllib.parse.urlsplit(u)
+    except ValueError as e:
+        raise OcrError(f"некорректный URL «{u}»: {e}") from None
+    if parts.scheme not in ("http", "https"):
+        raise OcrError(f"URL должен начинаться с http(s):// — «{u}»")
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        raise OcrError(f"в URL нет имени хоста — «{u}»")
+    if parts.username is not None or parts.password is not None:
+        raise OcrError("URL не должен содержать логин/пароль")
+    if parts.scheme == "http" and not _is_loopback(host):
+        raise OcrError(f"plain HTTP разрешён только для loopback — «{u}»")
+    return u.rstrip("/")
+
+
+def _origin(url: str) -> tuple | None:
+    """(scheme, host, port) для сравнения origin; None если не разбирается."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        scheme = p.scheme.lower()
+        host = (p.hostname or "").lower().rstrip(".")
+        port = p.port or (443 if scheme == "https"
+                          else 80 if scheme == "http" else None)
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return scheme, host, port
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect-обработчик, не утекающий Authorization.
+
+    HTTPS→HTTP запрещён целиком; редирект на другой origin разрешён, но
+    без Authorization (ключ API не уезжает на чужой хост); на plain HTTP
+    редирект только на loopback — та же политика, что и у base_url.
+    Нарушение политики → None, urllib поднимет исходный HTTPError."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            parts = urllib.parse.urlsplit(newurl)
+        except ValueError:
+            return None
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None
+        if parts.scheme == "http" and not _is_loopback(
+                parts.hostname.lower().rstrip(".")):
+            return None
+        if urllib.parse.urlsplit(req.full_url).scheme == "https" \
+                and parts.scheme == "http":
+            return None  # понижение TLS запрещено
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(req.full_url) != _origin(newurl):
+            for k in list(new.headers) + list(new.unredirected_hdrs):
+                if k.lower() == "authorization":
+                    new.headers.pop(k, None)
+                    new.unredirected_hdrs.pop(k, None)
+        return new
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _urlopen(req, timeout):
+    return _OPENER.open(req, timeout=timeout)
+
+
 # --- Детекция ----------------------------------------------------------------
 
 def detect_text_blocks(samples: bytes, width: int, height: int,
@@ -60,7 +178,9 @@ def detect_text_blocks(samples: bytes, width: int, height: int,
     lines — rect каждой строки, size — медианный размер строк).
     """
     img = np.frombuffer(samples, dtype=np.uint8).reshape(height, width, -1)
-    dark = img[..., :3].astype(np.float64).mean(axis=2) < 128
+    # Целочисленная сумма каналов вместо float64-копии полной страницы:
+    # сумма трёх uint8 влезает в uint16, порог 128*3.
+    dark = img[..., :3].astype(np.uint16).sum(axis=2) < 384
 
     rows = dark.sum(axis=1)
     # Почти сплошные тёмные ряды — линейки/разделители таблиц, не текст.
@@ -114,7 +234,7 @@ def _split_at_valleys(runs: list[tuple[int, int]],
     рядов между ними нет, и две текстовые строки сливались в одну
     (высота ≈ 2× медианной). Режем только такие пробеги — по минимуму
     профиля в средней трети — не трогая аскендеры/десцендеры одной строки."""
-    med = float(np.median([b - a for a, b in runs]))
+    med = float(np.median([b - a for a, b in runs])) if runs else 0.0
     out: list[tuple[int, int]] = []
     stack = list(runs)
     while stack:
@@ -264,66 +384,286 @@ _PROMPT = (
     "шрифта на изображении. Если текста нет, text — пустая строка.")
 
 
+class _CancelFlag:
+    """is_set() по любому из событий: внешнее (GUI) или внутреннее (fatal)."""
+
+    def __init__(self, *events):
+        self._events = tuple(e for e in events if e is not None)
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self._events)
+
+
+class _Retry(Exception):
+    """Временный сбой: очередная попытка (с паузой) имеет смысл."""
+
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.message = message
+        self.retry_after = retry_after
+
+
 class OcrClient:
-    def __init__(self, cfg: OcrConfig):
+    def __init__(self, cfg: OcrConfig, cancel_event=None):
         self.cfg = cfg
+        # threading.Event из GUI или _CancelFlag оркестратора (duck-typing).
+        self._cancel = cancel_event
 
     def transcribe_crop(self, png: bytes) -> tuple[str, dict]:
         """Кроп → (текст, стиль). Стиль — только явные теги из JSON;
-        отсутствующие заполняет эвристика детекции."""
-        payload = {
+        отсутствующие заполняет эвристика детекции.
+
+        Ретраи — только временные сетевые сбои и HTTP 408/429/5xx;
+        остальное — OcrError сразу. Все попытки делят общий дедлайн."""
+        url = _validate_url(self.cfg.base_url) + "/chat/completions"
+        payload = json.dumps({
             "model": self.cfg.model,
             "temperature": 0,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": _PROMPT},
                 {"type": "image_url",
                  "image_url": {"url": "data:image/png;base64,"
-                                         + base64.b64encode(png).decode()}},
+                                          + base64.b64encode(png).decode()}},
             ]}],
-        }
+        }).encode("utf-8")
+        deadline = time.monotonic() + _TOTAL_DEADLINE
+        last = "нет ответа"
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            self._check("запрос")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                body = self._attempt(url, payload, remaining, deadline)
+            except _Retry as r:
+                last = r.message
+                if attempt >= _MAX_ATTEMPTS:
+                    break
+                self._check("между попытками")
+                pause = _retry_pause(attempt, r.retry_after, deadline)
+                if time.monotonic() >= deadline:
+                    break
+                self._sleep_cancellable(pause)
+                continue
+            return _parse_reply(_extract_content(body))
+        raise OcrError(f"OCR не удался после {_MAX_ATTEMPTS} попыток: {last}")
+
+    def _check(self, where: str) -> None:
+        if self._cancel is not None and self._cancel.is_set():
+            raise OcrCancelled(f"OCR отменено ({where})")
+
+    def _sleep_cancellable(self, seconds: float) -> None:
+        """Пауза между попытками: не спим мимо отмены/фатального сбоя."""
+        end = time.monotonic() + max(0.0, seconds)
+        while True:
+            self._check("между попытками")
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(left, 0.1))
+
+    def _attempt(self, url: str, payload: bytes, remaining: float,
+                 deadline: float) -> bytes:
+        """Один запрос → тело ответа. Временный сбой → _Retry,
+        фатальный → OcrError, всё чужое нормализуется в OcrError."""
         req = urllib.request.Request(
-            self.cfg.base_url + "/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
+            url, data=payload, method="POST",
             headers={"Content-Type": "application/json",
+                     "Accept": "application/json",
                      "Authorization": "Bearer " + self.cfg.api_key})
         try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-                body = json.load(resp)
+            resp = _urlopen(
+                req, timeout=max(1.0, min(_REQUEST_TIMEOUT, remaining)))
         except urllib.error.HTTPError as e:
-            raise OcrError(f"HTTP {e.code}: {_body_text(e)}") from None
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise OcrError(f"нет ответа API: {e}") from None
-        except json.JSONDecodeError as e:
-            raise OcrError(f"ответ не JSON: {e}") from None
+            body = _error_body(e)
+            try:
+                if e.code == 408 or e.code == 429 or 500 <= e.code <= 599:
+                    raise _Retry(f"HTTP {e.code}: {body}",
+                                 _retry_after(getattr(e, "headers", None))
+                                 ) from None
+                raise OcrError(f"HTTP {e.code}: {body}") from None
+            finally:
+                e.close()
+        except http.client.HTTPException as e:
+            # IncompleteRead и т.п. — нарушение протокола, не «сеть моргнула»:
+            # фатально, иначе битый прокси зациклит ретраи.
+            raise OcrError(
+                f"нарушение HTTP-протокола: {e.__class__.__name__}: {e}"
+            ) from None
+        except urllib.error.URLError as e:
+            reason = getattr(e, "reason", None)
+            text = str(reason or e)
+            if isinstance(reason, ssl.SSLError) \
+                    or "CERTIFICATE" in text.upper():
+                raise OcrError(f"ошибка TLS/сертификата: {text}") from None
+            raise _Retry(f"нет ответа API: {text}") from None
+        except (TimeoutError, ConnectionError, OSError) as e:
+            raise _Retry(f"сетевая ошибка: {e.__class__.__name__}: {e}"
+                         ) from None
+        status = getattr(resp, "status", None)
+        if not isinstance(status, int) or not 200 <= status <= 299:
+            raise OcrError(f"неожиданный статус ответа: HTTP {status}")
+        ctype = ""
+        if resp.headers is not None:
+            ctype = resp.headers.get("Content-Type") or ""
+        if ctype and "json" not in ctype.lower():
+            raise OcrError(f"ответ не JSON (Content-Type: {ctype})")
         try:
-            content = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise OcrError(f"неожиданный ответ API: {body}") from None
-        return _parse_reply(content)
+            body = _read_bounded(resp, _MAX_BODY, deadline)
+        except http.client.HTTPException as e:
+            raise OcrError(
+                f"обрыв ответа: {e.__class__.__name__}: {e}") from None
+        except (TimeoutError, ConnectionError, OSError) as e:
+            raise _Retry(
+                f"сетевая ошибка при чтении ответа: "
+                f"{e.__class__.__name__}: {e}") from None
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        self._check("после запроса")
+        return body
+
+
+def _retry_pause(attempt: int, retry_after: float | None,
+                 deadline: float) -> float:
+    """Пауза перед повтором: ограниченный экспоненциальный backoff,
+    Retry-After — с потолком; не выходим за общий дедлайн."""
+    pause = min(_BACKOFF_BASE * 2 ** (attempt - 1), _BACKOFF_CAP)
+    if retry_after is not None:
+        pause = min(_RETRY_AFTER_CAP, max(0.05, retry_after))
+    remaining = deadline - time.monotonic()
+    return max(0.0, min(pause, remaining))
+
+
+def _retry_after(headers) -> float | None:
+    """Retry-After (секунды или HTTP-date) → секунды; иначе None."""
+    raw = headers.get("Retry-After") if headers else None
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    if raw.isdigit():
+        return float(raw)
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return max(0.0, (dt - datetime.datetime.now(datetime.timezone.utc))
+               .total_seconds())
+
+
+def _read_bounded(resp, limit: int, deadline: float) -> bytes:
+    """Чтение тела ответа с потолком: Content-Length проверяем заранее,
+    читаем кусками и следим и за лимитом, и за wall-clock дедлайном."""
+    headers = getattr(resp, "headers", None)
+    cl = headers.get("Content-Length") if headers else None
+    if cl is not None:
+        try:
+            n = int(cl)
+        except (TypeError, ValueError):
+            raise OcrError(f"некорректный Content-Length: {cl!r}") from None
+        if n < 0:
+            raise OcrError(f"некорректный Content-Length: {cl!r}")
+        if n > limit:
+            raise OcrError(f"ответ слишком большой: {n} байт > {limit}")
+    chunks = []
+    total = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise OcrError("истёк дедлайн чтения ответа")
+        chunk = resp.read(_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise OcrError(f"ответ слишком большой: > {limit} байт")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _extract_content(body: bytes) -> str:
+    """Тело API-ответа → строка content последнего сообщения."""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except UnicodeDecodeError as e:
+        raise OcrError(f"ответ API не UTF-8: {e}") from None
+    except json.JSONDecodeError as e:
+        raise OcrError(f"ответ не JSON: {e}") from None
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise OcrError(
+            "неожиданный ответ API: нет choices/message/content") from None
+    if isinstance(content, list):  # некоторые провайдеры отдают части
+        if not all(isinstance(p, dict) and isinstance(p.get("text"), str)
+                   for p in content):
+            raise OcrError("неожиданный ответ API: content не строка")
+        content = "".join(p["text"] for p in content)
+    if not isinstance(content, str):
+        raise OcrError("неожиданный ответ API: content не строка")
+    return content
+
+
+def _error_body(e: urllib.error.HTTPError) -> str:
+    """Короткий текст тела HTTP-ошибки; чтение жёстко ограничено."""
+    fp = getattr(e, "fp", None)
+    if fp is None:
+        return ""
+    headers = getattr(e, "headers", None)
+    cl = headers.get("Content-Length") if headers else None
+    if cl and str(cl).strip().isdigit() and int(cl) > _MAX_ERROR_BODY:
+        try:
+            fp.close()
+        except Exception:
+            pass
+        return "<тело ошибки не прочитано: слишком большое>"
+    try:
+        raw = fp.read(_MAX_ERROR_BODY + 1)
+    except Exception:
+        return ""
+    finally:
+        try:
+            fp.close()
+        except Exception:
+            pass
+    return raw.decode("utf-8", "replace").strip()[:300]
 
 
 _STYLE_KEYS = ("bold", "italic", "serif", "mono")
 
 
 def _parse_reply(content: str) -> tuple[str, dict]:
-    """Ответ модели → (текст, теги стиля). Не-JSON ответ — просто текст
-    (модель проигнорировала формат), стиль останется на эвристике."""
+    """Ответ модели → (текст, теги стиля).
+
+    Не-JSON ответ — просто текст (модель проигнорировала формат), стиль
+    останется на эвристике детекции. Валидный JSON чужой схемы — OcrError:
+    вставлять сырой JSON в документ нельзя. Булевы теги — строго
+    true/false (строка "false" не bool)."""
     raw = _clean_text(content)
+    if not raw:
+        return "", {}
     try:
         obj = json.loads(raw)
     except json.JSONDecodeError:
         return raw, {}
-    if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
-        return raw, {}
-    style = {k: bool(obj[k]) for k in _STYLE_KEYS if k in obj}
-    return obj["text"].strip(), style
-
-
-def _body_text(e: urllib.error.HTTPError) -> str:
-    try:
-        return e.read().decode("utf-8", "replace")[:300]
-    except Exception:
-        return ""
+    if not isinstance(obj, dict):
+        raise OcrError("неожиданный ответ модели: JSON не объект с «text»")
+    text = obj.get("text")
+    if not isinstance(text, str):
+        raise OcrError("неожиданный ответ модели: нет строкового «text»")
+    style = {}
+    for k in _STYLE_KEYS:
+        if k in obj:
+            v = obj[k]
+            if not isinstance(v, bool):
+                raise OcrError(f"неожиданный ответ модели: «{k}» не true/false")
+            style[k] = v
+    return text.strip(), style
 
 
 def _clean_text(content: str) -> str:
@@ -338,28 +678,112 @@ def _clean_text(content: str) -> str:
 # --- Оркестратор страницы ------------------------------------------------------
 
 def run_page_ocr(cfg: OcrConfig, pixmap: pymupdf.Pixmap, zoom: float,
-                 max_workers: int = 4) -> list[OcrBlock]:
-    """Страница → блоки с текстом. Любая ошибка транскрипции поднимается
-    наверх (политика «прервать всё»: вызывающий ничего не вставляет)."""
+                 max_workers: int = 4,
+                 cancel_event: threading.Event | None = None) -> list[OcrBlock]:
+    """Страница → блоки с текстом.
+
+    Политика «прервать всё»: первая ошибка транскрипции — фатальная,
+    остальные задачи отменяются (cancel_futures), ошибка поднимается
+    наверх; вызывающий ничего не вставляет.
+
+    cancel_event — threading.Event из GUI: кооперативная отмена,
+    проверяется до запуска, до/после каждого запроса и между задачами;
+    отмена → OcrCancelled. Ограничение urllib: блокирующее чтение уже
+    открытого ответа нельзя прервать из другого потока — такое чтение
+    завершится на ближайшей границе куска/таймаута сокета, но ретраи и
+    новые запросы прекращаются мгновенно. Очередь кропов ограничена,
+    PNG кропов создаются внутри задач (не все сразу в памяти)."""
+    if cancel_event is not None \
+            and not callable(getattr(cancel_event, "is_set", None)):
+        raise TypeError("cancel_event должен быть threading.Event или None")
+    cancel = threading.Event()
+    flag = _CancelFlag(cancel, cancel_event)
+    if flag.is_set():
+        raise OcrCancelled("OCR отменено до запуска")
     blocks = detect_text_blocks(pixmap.samples, pixmap.width, pixmap.height,
                                 zoom)
     if not blocks:
         return []
-    crops = [_crop_png(pixmap, b, zoom) for b in blocks]
+    max_workers = max(1, int(max_workers))
+    window = max(2 * max_workers, max_workers + 2)
+    results: dict[int, tuple[str, dict]] = {}
+    failure: Exception | None = None
+    cancelled = False
 
-    def one(b: OcrBlock, png: bytes) -> tuple[str, dict]:
-        c = OcrClient(cfg)
+    def worker(idx: int, block: OcrBlock) -> tuple[int, str, dict]:
+        if flag.is_set():
+            raise OcrCancelled("отменено")
+        png = _crop_png(pixmap, block, zoom)  # кроп внутри задачи
+        if flag.is_set():
+            raise OcrCancelled("отменено")
         try:
-            return c.transcribe_crop(png)
+            client = OcrClient(cfg)
+            client._cancel = flag  # кооперативная отмена внутри ретраев
+            text, style = client.transcribe_crop(png)
         except OcrError:
-            return c.transcribe_crop(png)  # один ретрай на кроп
+            # Политика «прервать всё» — ставим флаг В воркере, не дожидаясь,
+            # пока главный цикл увидит failure: соседние задачи и уже
+            # запущенные ретраи останавливаются на ближайшей проверке.
+            cancel.set()
+            raise
+        return idx, text, style
 
+    pending: set = set()
+    feed = iter(enumerate(blocks))
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futures = [ex.submit(one, b, png) for b, png in zip(blocks, crops)]
-        for b, fut in zip(blocks, futures):
-            text, style = fut.result()
-            # Явные теги LLM перекрывают эвристику; недостающие — из неё.
-            b.text, b.style = text, {**b.style, **style}
+        def fill() -> None:
+            # Ограниченное окно постановки: не все future сразу.
+            while len(pending) < window:
+                nxt = next(feed, None)
+                if nxt is None:
+                    return
+                pending.add(ex.submit(worker, *nxt))
+
+        fill()
+        while pending and failure is None and not cancelled:
+            try:
+                fut = next(concurrent.futures.as_completed(
+                    tuple(pending), timeout=_POLL))
+            except (concurrent.futures.TimeoutError, TimeoutError):
+                if flag.is_set():
+                    cancelled = True
+                    break
+                continue
+            pending.discard(fut)
+            try:
+                idx, text, style = fut.result()
+            except OcrCancelled:
+                cancelled = True
+                break
+            except OcrError as e:
+                failure = e
+                break  # первая fatal-ошибка
+            except Exception as e:
+                failure = OcrError(
+                    f"сбой задачи OCR: {e.__class__.__name__}: {e}")
+                break
+            results[idx] = (text, style)
+            fill()
+
+        # Фатальный сбой/отмена: ставим внутренний флаг, чтобы уже начатые
+        # задачи не начинали новые ретраи и завершились на ближайшей проверке
+        # (не ждём их остаток дедлайна в shutdown ниже).
+        if failure is not None or cancelled:
+            cancel.set()
+        # Дренаж: не начатые задачи отменяем; начатые видят флаг и завершаются
+        # быстро (ретраи не начинаются), дожидаемся их в shutdown ниже.
+        for f in pending:
+            f.cancel()
+
+    if failure is not None:
+        raise failure
+    if cancelled or flag.is_set():
+        raise OcrCancelled("OCR отменено")
+    for idx, (text, style) in results.items():
+        b = blocks[idx]
+        # Явные теги LLM перекрывают эвристику; недостающие — из неё.
+        b.text = text
+        b.style = {**b.style, **style}
     return [b for b in blocks if b.text]
 
 

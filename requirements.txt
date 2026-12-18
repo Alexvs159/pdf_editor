@@ -1,3 +1,6 @@
-PyMuPDF>=1.24
-PyQt6>=6.6
-numpy
+# Python >= 3.14 (AGENTS.md; venv в .venv/)
+# Полы = проверенные установленные версии, крышки = major-семейство,
+# для которого написан код. Без lock-хешей.
+PyMuPDF>=2.0,<3      # код требует 2.x API: get_fonts 7-кортеж, insert_font(fontbuffer=…)
+PyQt6>=6.11,<7       # проверено 6.11 (QGraphicsSceneContextMenuEvent.screenPos и др.)
+numpy>=2.5,<3        # профили строк/абзацев по растру; проверено 2.5.x

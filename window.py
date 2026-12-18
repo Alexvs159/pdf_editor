@@ -3,8 +3,21 @@
 Правка текста — прямо на странице: двойной клик по рамке блока создаёт
 in-place редактор (QGraphicsTextItem). Панель шрифта/размера/Применить
 видна всегда; без выбранного блока её поля отключены.
+
+Надёжность:
+- открытие файла транзакционно: смена документа только после успешного
+  PdfDocument(path); сбой не трогает текущий документ, undo и dirty;
+- OCR-воркер получает путь + индексы страниц, сам открывает независимый
+  pymupdf-документ и рендерит страницы по одной; результат привязан к
+  поколению документа и отклоняется, если документ менялся;
+- закрытие окна при работающем OCR: кооперативная отмена (threading.Event,
+  cancel()) и отложенное закрытие; terminate не используется;
+- миниатюры ленивые: список создаётся сразу, растры — по одному за тик;
+  после правки обновляется точечно.
 """
+import functools
 import os
+import threading
 
 from PyQt6.QtCore import (
     QRectF, QSettings, QSize, Qt, QThread, QTimer, pyqtSignal,
@@ -20,7 +33,9 @@ from PyQt6.QtWidgets import (
     QGraphicsScene, QGraphicsTextItem, QGraphicsView, QSplitter, QVBoxLayout,
     QWidget,
 )
-from PyQt6.QtPrintSupport import QPrintDialog, QPrinter
+from PyQt6.QtPrintSupport import (
+    QAbstractPrintDialog, QPrintDialog, QPrinter,
+)
 
 import pymupdf
 
@@ -29,6 +44,23 @@ from document import PdfDocument, _base14_key, _clean_font_name
 
 THUMB_W = 120
 VIEW_ZOOM = 2.0
+
+
+def _safe_slot(fn):
+    """Обёртка слота: исключение в слоте Qt по умолчанию роняет процесс
+    (с несохранёнными правками). Критические слоты не должны уметь это."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except Exception as e:  # noqa: BLE001 — граница Qt/Python
+            try:
+                QMessageBox.critical(self, "PDF Editor",
+                                     f"Внутренняя ошибка:\n{e}")
+            except Exception:
+                pass
+            return None
+    return wrapper
 
 
 def parse_page_ranges(spec: str, total: int) -> list[int]:
@@ -157,29 +189,56 @@ class OcrSettingsDialog(QDialog):
 
 
 class OcrWorker(QThread):
-    """Транскрипция подготовленных растров страниц вне главного потока.
-    Результат применяется только целиком: сбой → failed, вставок нет."""
+    """OCR вне GUI-потока: воркер получает снимок текущего документа
+    (bytes) + индексы страниц, открывает независимый pymupdf-документ и
+    рендерит страницы по одной (растр не копится в памяти). Снимок
+    включает несохранённые правки. Результат привязан к поколению
+    документа; отмена кооперативная — threading.Event + cancel(),
+    без terminate."""
 
     progress = pyqtSignal(int, int)  # готово страниц, всего
     ok = pyqtSignal(list)            # [(индекс страницы, [OcrBlock])]
     failed = pyqtSignal(str)
 
-    def __init__(self, cfg: ocr.OcrConfig, pages: list[tuple[int, pymupdf.Pixmap]]):
+    def __init__(self, cfg: ocr.OcrConfig, data: bytes, pages: list[int],
+                 zoom: float, generation: int):
         super().__init__()
         self.cfg = cfg
-        self.pages = pages
+        self.data = data
+        self.pages = list(pages)
+        self.zoom = zoom
+        self.generation = generation   # поколение документа на момент запуска
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        """Кооперативная отмена: воркер прекращает новые запросы и задачи
+        на ближайшей границе (до/после запроса, между кропами)."""
+        self._cancel.set()
 
     def run(self) -> None:
+        d = None
         try:
-            out = []
-            for n, (idx, pix) in enumerate(self.pages):
-                blocks = ocr.run_page_ocr(self.cfg, pix, VIEW_ZOOM)
+            d = pymupdf.open(stream=self.data, filetype="pdf")
+            out: list[tuple[int, list]] = []
+            for n, idx in enumerate(self.pages):
+                if self._cancel.is_set():
+                    raise ocr.OcrCancelled("OCR отменено")
+                pix = d[idx].get_pixmap(
+                    matrix=pymupdf.Matrix(self.zoom, self.zoom), alpha=False)
+                blocks = ocr.run_page_ocr(self.cfg, pix, self.zoom,
+                                          cancel_event=self._cancel)
+                pix = None  # растр страницы больше не нужен
                 if blocks:
                     out.append((idx, blocks))
                 self.progress.emit(n + 1, len(self.pages))
             self.ok.emit(out)
+        except ocr.OcrCancelled as e:
+            self.failed.emit(str(e))
         except Exception as e:
             self.failed.emit(str(e))
+        finally:
+            if d is not None:
+                d.close()
 
 
 class MainWindow(QMainWindow):
@@ -191,6 +250,9 @@ class MainWindow(QMainWindow):
         self.selected = -1
         self._undo_stack = []
         self._dirty = False                            # есть несохранённые правки
+        self._generation = 0                           # версия содержимого документа
+        self._edited_pages: set[int] = set()           # страницы с правками с последнего undo
+        self._thumb_stale: set[int] = set()            # миниатюры, требующие отрисовки
         self.ocr_worker: OcrWorker | None = None       # OCR в фоне
         self._ocr_cfg: ocr.OcrConfig | None = None     # настройки запуска
         self.overlay: QGraphicsTextItem | None = None  # in-place редактор
@@ -198,6 +260,8 @@ class MainWindow(QMainWindow):
         self.overlay_bg = None                         # белая подложка под ним
         self.overlay_idx = None                        # блок, который правим
         self.edit_rect = None                          # исходный rect блока
+        self._overlay_touched = False                  # в оверлее есть набранный текст
+        self._close_after_ocr = False                  # отложенное закрытие окна
 
         self.setWindowTitle("PDF Editor")
         self.resize(1280, 860)
@@ -299,24 +363,49 @@ class MainWindow(QMainWindow):
             self.open_pdf(pdf_path)
 
     # -- файлы ------------------------------------------------------------
-    def open_pdf(self, path: str) -> None:
+    def open_pdf(self, path: str) -> bool:
+        """Открыть PDF. Транзакционно: документ меняется только после
+        успешного создания PdfDocument с ненулевым числом страниц; сбой
+        не трогает ни текущий документ, ни undo, ни dirty. Перед сменой —
+        гварды оверлея и несохранённых правок."""
+        if not self._prepare_document_change("открытием"):
+            return False
         try:
-            self.doc = PdfDocument(path)
+            new_doc = PdfDocument(path)
         except Exception as e:
-            QMessageBox.critical(self, "PDF Editor", f"Не удалось открыть файл:\n{e}")
-            self.doc = None
-            return
-        self.setWindowTitle(f"PDF Editor — {os.path.basename(path)}")
+            QMessageBox.critical(self, "PDF Editor",
+                                 f"Не удалось открыть файл:\n{e}")
+            return False  # старый документ и его состояние не тронуты
+        if new_doc.page_count == 0:
+            new_doc.doc.close()
+            QMessageBox.critical(self, "PDF Editor",
+                                 f"В файле нет страниц:\n{path}")
+            return False
+        old = self.doc
+        self._swap_document(new_doc, os.path.basename(path))
+        if old is not None:
+            old.doc.close()
+        return True
+
+    def _swap_document(self, new_doc: PdfDocument, title: str) -> None:
+        """Атомарная смена документа + полный сброс GUI-состояния."""
+        self.doc = new_doc
+        self.selected = -1
+        self._generation += 1      # прежние результаты OCR устарели
         self._undo_stack.clear()
-        self._dirty = False
+        self._edited_pages.clear()
+        self._fam_cache = None     # кэш шрифтов — по документу
+        self.setWindowTitle(f"PDF Editor — {title}")
+        self.info.setText("Блок не выбран")
+        self.set_block_controls_enabled(False)
+        self._populate_thumbs()
+        self._fill_font_combo()
         self.thumbs.blockSignals(True)
-        self.thumbs.clear()
-        for i in range(self.doc.page_count):
-            pix = self.doc.thumbnail_pixmap(i)
-            item = QListWidgetItem(QIcon(QPixmap.fromImage(pixmap_to_qimage(pix))), f"Стр. {i + 1}")
-            item.setData(Qt.ItemDataRole.UserRole, i)
-            self.thumbs.addItem(item)
+        self.thumbs.setCurrentRow(0)
         self.thumbs.blockSignals(False)
+        self.select_page(0)
+
+    def _fill_font_combo(self) -> None:
         self.font_combo.blockSignals(True)
         self.font_combo.clear()
         self.font_combo.addItem("Авто (сохранить исходный)", "auto")
@@ -332,34 +421,148 @@ class MainWindow(QMainWindow):
         for cjk in ("china-s", "china-ss", "japan", "korea"):
             self.font_combo.addItem(f"CJK: {cjk}", cjk)
         self.font_combo.blockSignals(False)
-        self.thumbs.setCurrentRow(0)
 
+    def _populate_thumbs(self) -> None:
+        """Миниатюры лениво: список создаётся сразу, растры рендерятся по
+        одному за тик цикла событий — интерфейс не блокируется."""
+        self.thumbs.blockSignals(True)
+        self.thumbs.clear()
+        for i in range(self.doc.page_count):
+            item = QListWidgetItem(f"Стр. {i + 1}")
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            self.thumbs.addItem(item)
+        self.thumbs.blockSignals(False)
+        self._thumb_stale = set(range(self.doc.page_count))
+        self._schedule_thumbs()
+
+    def _schedule_thumbs(self, i: int = 0) -> None:
+        if self.doc is None or i >= self.doc.page_count:
+            return
+        QTimer.singleShot(0, lambda i=i: self._render_thumb_step(i))
+
+    def _render_thumb_step(self, i: int) -> None:
+        if self.doc is None or i >= self.doc.page_count:
+            return
+        if i in self._thumb_stale:
+            self._render_thumb(i)
+        self._schedule_thumbs(i + 1)
+
+    def _render_thumb(self, i: int) -> None:
+        if self.doc is None or not 0 <= i < self.doc.page_count:
+            return
+        item = self.thumbs.item(i)
+        if item is None:
+            return
+        item.setIcon(QIcon(QPixmap.fromImage(
+            pixmap_to_qimage(self.doc.thumbnail_pixmap(i)))))
+        self._thumb_stale.discard(i)
+
+    def _refresh_thumb(self, i: int) -> None:
+        """Точечное обновление одной миниатюры после правки страницы."""
+        self._render_thumb(i)
+
+    @_safe_slot
     def open_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Открыть PDF", "", "PDF (*.pdf)")
         if path:
             self.open_pdf(path)
 
-    def prompt_save(self) -> None:
+    def _overlay_prompt(self, action: str) -> bool | None:
+        """Активный in-place редактор: True — применить, False — отбросить,
+        None — отменить действие. Без набранного текста — тихо отбросить."""
+        if self.overlay is None or not self._overlay_touched:
+            return False
+        r = QMessageBox.question(
+            self, "PDF Editor",
+            f"В редакторе есть набранный, но не применённый текст.\n"
+            f"Применить его перед {action}?",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes)
+        if r == QMessageBox.StandardButton.Yes:
+            return True
+        if r == QMessageBox.StandardButton.No:
+            return False
+        return None
+
+    def _dirty_prompt(self, action: str) -> str:
+        """'save' — сохранить перед действием, 'discard' — продолжить без
+        сохранения, 'cancel' — отменить действие."""
+        if not self._dirty:
+            return "discard"
+        r = QMessageBox.question(
+            self, "PDF Editor",
+            f"Есть несохранённые правки. Сохранить их перед {action}?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save)
+        if r == QMessageBox.StandardButton.Save:
+            return "save"
+        if r == QMessageBox.StandardButton.Discard:
+            return "discard"
+        return "cancel"
+
+    def _prepare_document_change(self, action: str) -> bool:
+        """Гвард перед сменой/закрытием документа: набранный в оверлее
+        текст не теряем (применяем или спрашиваем), несохранённые правки —
+        сохраняем/отбрасываем по выбору. False — действие отменено."""
+        ans = self._overlay_prompt(action)
+        if ans is None:
+            return False
+        if ans:
+            if not self.apply_edit():
+                # Правка не прошла: ввод остался в оверлее, документ не менялся
+                return False
+        else:
+            self.cancel_edit()
+        what = self._dirty_prompt(action)
+        if what == "save":
+            if not self.prompt_save():
+                return False  # сохранение не удалось — документ не меняем
+        elif what != "discard":
+            return False
+        return True
+
+    def prompt_save(self) -> bool:
+        """Сохранить как. Возвращает успех. Активный оверлей применяем
+        явно, чтобы набранный текст попал в файл."""
         if not self.doc:
-            return
+            return False
+        ans = self._overlay_prompt("сохранением")
+        if ans is None:
+            return False
+        if ans and not self.apply_edit():
+            return False
         path, _ = QFileDialog.getSaveFileName(
             self, "Сохранить как", self.doc.path, "PDF (*.pdf)")
         if not path:
-            return
+            return False
         try:
             self.doc.save_as(path)
         except Exception as e:
             # Без catch исключение в слоте Qt роняет приложение вместе
             # с несохранёнными правками.
             QMessageBox.critical(self, "PDF Editor", f"Не удалось сохранить:\n{e}")
-            return
+            return False
         self._dirty = False
         QMessageBox.information(self, "PDF Editor", f"Сохранено: {path}")
+        return True
 
     def print_pages(self) -> None:
-        """Печать через системный диалог: выбор страниц — номера/диапазоны."""
+        """Печать через системный диалог: выбор страниц — номера/диапазоны
+        только в нашем вводе; диапазон в диалоге Qt отключён."""
         if not self.doc:
             return
+        ans = self._overlay_prompt("печатью")
+        if ans is None:
+            return
+        if ans:
+            if not self.apply_edit():
+                return
+        else:
+            self.cancel_edit()
         spec, ok = QInputDialog.getText(
             self, "Печать",
             f"Страницы: номера через запятую или диапазоны (например 1,3,5-7).\n"
@@ -373,7 +576,12 @@ class MainWindow(QMainWindow):
             return
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         printer.setDocName(os.path.basename(self.doc.path))
-        if QPrintDialog(printer, self).exec() != QDialog.DialogCode.Accepted:
+        dlg = QPrintDialog(printer, self)
+        # Единый источник диапазона — наш ввод выше; окно Qt диапазон
+        # страниц не предлагает, чтобы не было двух несогласованных фильтров.
+        dlg.setOption(QAbstractPrintDialog.PrintDialogOption.PrintPageRange,
+                      False)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         try:
             self.print_pages_to(printer, pages)
@@ -389,7 +597,9 @@ class MainWindow(QMainWindow):
         try:
             for pos, i in enumerate(pages):
                 if pos:
-                    printer.newPage()
+                    if not printer.newPage():
+                        raise RuntimeError(
+                            "Не удалось перейти на новую страницу принтера")
                 img = pixmap_to_qimage(self.doc.page_pixmap(i, zoom=2.5))
                 # Логическая система координат — страница принтера в пунктах.
                 page = printer.pageRect(QPrinter.Unit.Point)
@@ -433,18 +643,20 @@ class MainWindow(QMainWindow):
         if self.doc:
             self.run_ocr(list(range(self.doc.page_count)))
 
-    def run_ocr(self, pages: list[int]) -> None:
-        """Растры выбранных страниц → фоновый воркер; вставка только при
-        успехе ВСЕХ страниц (политика «прервать всё»)."""
+    def run_ocr(self, pages: list[int]) -> bool:
+        """OCR выбранных страниц в фоне. Воркер получает снимок текущего
+        документа + индексы и сам рендерит страницы по одной (растры не
+        держатся в GUI). Результат привязан к поколению документа: если до
+        завершения документ изменят — применение отменяется."""
         if not self.doc or self.ocr_worker is not None or not pages:
-            return
+            return False
         cfg = load_ocr_config()
         if not cfg.configured():
             QMessageBox.warning(self, "OCR",
                                 "Не заданы base_url, модель или ключ API.\n"
                                 "Открою настройки OCR.")
             self.edit_ocr_settings()
-            return
+            return False
         # shortcut: повёрнутые страницы пропускаем — текст вставился бы
         # вместе с поворотом страницы; апгрейд — пересчёт через матрицу.
         rotated = [i for i in pages if self.doc.doc[i].rotation % 360]
@@ -454,7 +666,7 @@ class MainWindow(QMainWindow):
                                 "Пропущены повёрнутые страницы: "
                                 + ", ".join(str(i + 1) for i in rotated))
         if not pages:
-            return
+            return False
         with_text = [i for i in pages
                      if self.doc.doc[i].get_text().strip()]
         if with_text:
@@ -464,75 +676,94 @@ class MainWindow(QMainWindow):
                 + ", ".join(str(i + 1) for i in with_text)
                 + ". Добавить ещё один?")
             if reply != QMessageBox.StandardButton.Yes:
-                return
-        pixmaps = [(i, self.doc.page_pixmap(i, zoom=VIEW_ZOOM))
-                   for i in pages]
+                return False
         self._ocr_cfg = cfg
-        self.ocr_worker = OcrWorker(cfg, pixmaps)
+        self.ocr_worker = OcrWorker(cfg, self.doc.doc.tobytes(), pages,
+                                    VIEW_ZOOM, self._generation)
         self.ocr_worker.progress.connect(self._ocr_progress)
         self.ocr_worker.ok.connect(self._ocr_done)
         self.ocr_worker.failed.connect(self._ocr_failed)
         for a in self._ocr_actions:
             a.setEnabled(False)
         QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
-        self.statusBar().showMessage(f"OCR: 0/{len(pixmaps)}")
+        self.statusBar().showMessage(f"OCR: 0/{len(pages)}")
         self.ocr_worker.start()
+        return True
 
+    @_safe_slot
     def _ocr_progress(self, done: int, total: int) -> None:
         self.statusBar().showMessage(f"OCR: {done}/{total}")
 
+    @_safe_slot
     def _ocr_done(self, results: list) -> None:
-        self._ocr_finish()
+        w = self._ocr_finish()
+        if w is None or w.generation != self._generation:
+            # Документ менялся с запуска OCR (правка, undo, новый файл):
+            # результаты старого поколения применять нельзя.
+            QMessageBox.information(
+                self, "OCR",
+                "Результат OCR устарел: документ изменился. Ничего не вставлено.")
+            return
         if not results:
             QMessageBox.information(self, "OCR",
                                     "Текст на страницах не найден.")
             return
+        was_dirty = self._dirty
         self._snapshot()
         try:
             for idx, blocks in results:
                 self.doc.apply_ocr(idx, blocks,
                                    font_path=self._ocr_cfg.font_path)
         except Exception as e:
-            self.undo()  # откат к снимку до вставки
+            # apply_ocr exception-safe: документ у модели уже восстановлен,
+            # снимок возвращаем откатом, dirty возвращаем как было.
+            self.undo()
+            self._dirty = was_dirty
             QMessageBox.critical(self, "OCR",
                                  f"Не удалось вставить текст:\n{e}")
             return
         self._dirty = True
+        self._bump()
         self.select_page(self.page_idx)
-        self.thumbs.blockSignals(True)
         for idx, _blocks in results:
-            item = self.thumbs.item(idx)
-            if item is not None:
-                item.setIcon(QIcon(QPixmap.fromImage(pixmap_to_qimage(
-                    self.doc.thumbnail_pixmap(idx)))))
-        self.thumbs.blockSignals(False)
+            self._edited_pages.add(idx)
+            self._refresh_thumb(idx)
         total = sum(len(b) for _i, b in results)
         self.info.setText(f"OCR: добавлено блоков {total} (Ctrl+Z — отменить)")
 
+    @_safe_slot
     def _ocr_failed(self, msg: str) -> None:
         self._ocr_finish()
         QMessageBox.critical(self, "OCR",
                              f"OCR прерван, изменений нет:\n{msg}")
 
-    def _ocr_finish(self) -> None:
+    def _ocr_finish(self) -> OcrWorker | None:
+        """Завершение OCR-фазы: воркер отпускаем (кооперативная отмена как
+        страховка + ограниченное ожидание, terminate не используется)."""
         w, self.ocr_worker = self.ocr_worker, None
         if w is not None:
-            w.wait()
+            w.cancel()
+            w.wait(5000)
         for a in self._ocr_actions:
             a.setEnabled(True)
         QApplication.restoreOverrideCursor()
         self.statusBar().clearMessage()
+        return w
+
+    def _bump(self) -> None:
+        """Содержимое документа изменилось: результаты OCR старого
+        поколения отклоняются."""
+        self._generation += 1
 
     # -- страницы и блоки -------------------------------------------------
+    @_safe_slot
     def select_page(self, row: int) -> None:
-        if not self.doc or row < 0:
+        if not self.doc or row < 0 or row >= self.doc.page_count:
             return
+        self.cancel_edit()  # сброс оверлея и его привязки к блоку
         self.page_idx = row
         self.selected = -1
         self.scene.clear()
-        self.overlay = None
-        self.overlay_bg = None
-        self.overlay_idx = None
         self.info.setText("Блок не выбран")
         self.set_block_controls_enabled(False)
         pix = self.doc.page_pixmap(self.page_idx, zoom=VIEW_ZOOM)
@@ -549,12 +780,14 @@ class MainWindow(QMainWindow):
             r.setData(0, n)
             self.scene.addItem(r)
 
+    @_safe_slot
     def on_block_selected(self) -> None:
         items = [it for it in self.scene.selectedItems() if isinstance(it, BlockItem)]
         if not items:
             if self.overlay is not None:
                 # Клик мимо блоков при открытом редакторе — выход без правки.
                 self.cancel_edit()
+            self.selected = -1  # снятие выделения сбрасывает выбор блока
             self.info.setText("Блок не выбран")
             self.set_block_controls_enabled(False)
             return
@@ -572,7 +805,7 @@ class MainWindow(QMainWindow):
     # -- правка in-place --------------------------------------------------
     def copy_block_text(self, idx: int) -> None:
         """Текст блока (в т.ч. ячейки таблицы) в буфер обмена."""
-        if 0 <= idx < len(self.blocks):
+        if isinstance(idx, int) and 0 <= idx < len(self.blocks):
             QApplication.clipboard().setText(self.blocks[idx].text)
 
     def _copy_selected(self) -> None:
@@ -587,14 +820,15 @@ class MainWindow(QMainWindow):
 
     def delete_block_text(self, idx: int) -> None:
         """Удалить текст блока — та же правка через модель (undo — Ctrl+Z)."""
-        if 0 <= idx < len(self.blocks):
+        if isinstance(idx, int) and 0 <= idx < len(self.blocks):
             self._submit(self.blocks[idx], "", None)
-            self.selected = None
+            self.selected = -1
 
     def _qt_family(self, font_name: str) -> str:
         """Семейство Qt для шрифта блока: буфер встроенного TTF/OTF
         загружается через QFontDatabase (кэш — одна загрузка на шрифт).
-        Пустая строка — подмена по имени (Base-14 или сбой загрузки)."""
+        Пустая строка — подмена по имени (Base-14 или сбой загрузки).
+        Кэш принадлежит документу и сбрасывается при смене документа."""
         if self._fam_cache is None:
             self._fam_cache = {}
         key = _clean_font_name(font_name).lower()
@@ -614,10 +848,13 @@ class MainWindow(QMainWindow):
     def start_edit(self, item: BlockItem) -> None:
         if not self.doc or not self.blocks:
             return
+        idx = item.data(0)
+        if not isinstance(idx, int) or not 0 <= idx < len(self.blocks):
+            return
         self.cancel_edit()
         item.setSelected(True)
-        self.overlay_idx = item.data(0)
-        b = self.blocks[self.overlay_idx]
+        self.overlay_idx = idx
+        b = self.blocks[idx]
         rect = item.sceneBoundingRect()
         self.edit_rect = rect
         self.overlay_bg = self.scene.addRect(
@@ -642,10 +879,16 @@ class MainWindow(QMainWindow):
         t.setZValue(1)
         self.overlay = t
         self.scene.addItem(t)
-        t.document().contentsChanged.connect(self._fit_overlay_bg)
+        self._overlay_touched = False
+        t.document().contentsChanged.connect(self._on_overlay_changed)
         self._fit_overlay_bg()
         t.setFocus()
         self.copy_sc.setEnabled(False)  # оверлей открыт — Ctrl+C работает в нём
+
+    def _on_overlay_changed(self) -> None:
+        """Набор текста в оверлее: маркер «есть неприменённый ввод»."""
+        self._overlay_touched = True
+        self._fit_overlay_bg()
 
     def _fit_overlay_bg(self) -> None:
         """Подложка растёт вместе с текстом по горизонтали и вертикали."""
@@ -657,11 +900,18 @@ class MainWindow(QMainWindow):
     def _overlay_text(self) -> str:
         # toPlainText() может дать U+2029 как разделитель абзацев —
         # приводим к "\n" (модель делит текст по "\n").
+        if self.overlay is None:
+            return ""
         return self.overlay.toPlainText().replace("\u2029", "\n")
 
     def cancel_edit(self) -> None:
+        """Закрыть in-place редактор без применения: сбрасываем не только
+        сам оверлей, но и его привязку к блоку (overlay_idx/edit_rect)."""
         t, self.overlay = self.overlay, None
         bg, self.overlay_bg = self.overlay_bg, None
+        self.overlay_idx = None
+        self.edit_rect = None
+        self._overlay_touched = False
         if bg is not None:
             self.scene.removeItem(bg)
         if t is not None:
@@ -684,37 +934,68 @@ class MainWindow(QMainWindow):
                 len(self._undo_stack) > 20 or total > 64 * 1024 * 1024):
             total -= len(self._undo_stack.pop(0))
 
+    def _redraw_keep_overlay(self, idx, text: str | None) -> None:
+        """Перерисовка страницы по фактическому состоянию документа с
+        восстановлением оверлея и набранного текста (ввод не теряем)."""
+        self.select_page(self.page_idx)
+        if text is None or idx is None or not 0 <= idx < len(self.blocks):
+            return
+        item = next((it for it in self.scene.items()
+                     if isinstance(it, BlockItem) and it.data(0) == idx), None)
+        if item is None:
+            return
+        self.start_edit(item)
+        if self.overlay is not None:
+            self.overlay.setPlainText(text)
+            self._overlay_touched = True
+
     def _submit(self, b, text: str, target: pymupdf.Rect | None,
-                choice: str | None = None, font_size: float | None = None) -> None:
-        """Общая точка применения: undo-снимок, правка модели, перерисовка."""
+                choice: str | None = None, font_size: float | None = None) -> bool:
+        """Общая точка применения: undo-снимок, правка модели, перерисовка.
+        Возвращает успех. При ошибке модели: снимок откатывается, dirty и
+        поколение не меняются, страница перерисовывается по фактическому
+        состоянию документа, набранный текст сохраняется в оверлее."""
+        keep_text = self._overlay_text() if self.overlay is not None else None
+        keep_idx = self.overlay_idx
         self._snapshot()
         try:
             self.doc.set_text(self.page_idx, b, text, font_choice=choice,
                               font_size=font_size, insert_rect=target)
         except Exception as e:
+            self._undo_stack.pop()  # документ не изменился — снимок не нужен
+            self._redraw_keep_overlay(keep_idx, keep_text)
             QMessageBox.critical(self, "PDF Editor", f"Ошибка редактирования:\n{e}")
-            return
+            return False
         self._dirty = True
+        self._bump()
         # Оверлей больше не нужен: снимок уже в undo, страницу перерисуем.
         self.overlay = None
         self.overlay_bg = None
         self.overlay_idx = None
+        self.edit_rect = None
+        self._overlay_touched = False
         self.copy_sc.setEnabled(True)  # оверлей закрыт — Ctrl+C снова у блока
         self.select_page(self.page_idx)
-        item = self.thumbs.currentItem()
-        if item is not None:
-            item.setIcon(
-                QIcon(QPixmap.fromImage(pixmap_to_qimage(self.doc.thumbnail_pixmap(self.page_idx))))
-            )
+        self._edited_pages.add(self.page_idx)
+        self._refresh_thumb(self.page_idx)
         self.info.setText("Изменено (Ctrl+Z — отменить)")
+        return True
 
-    def apply_edit(self) -> None:
-        """Применить текст из редактора и/или шрифт с размером к блоку."""
+    def apply_edit(self) -> bool:
+        """Применить текст из редактора и/или шрифт с размером к блоку.
+        Применяется только актуальный блок; возвращает успех."""
+        try:
+            return self._apply_edit_impl()
+        except Exception as e:
+            QMessageBox.critical(self, "PDF Editor", f"Внутренняя ошибка:\n{e}")
+            return False
+
+    def _apply_edit_impl(self) -> bool:
         if not self.doc:
-            return
-        idx = self.overlay_idx if self.overlay_idx is not None else self.selected
-        if idx is None or not 0 <= idx < len(self.blocks):
-            return
+            return False
+        idx = self.overlay_idx if self.overlay is not None else self.selected
+        if not isinstance(idx, int) or not 0 <= idx < len(self.blocks):
+            return False
         b = self.blocks[idx]
         target = None
         for it in self.scene.items():
@@ -722,18 +1003,21 @@ class MainWindow(QMainWindow):
                 target = self.scene_rect(it)
                 break
         text = self._overlay_text() if self.overlay is not None else b.text
-        self._submit(b, text, target, self.font_combo.currentData(),
-                     None if self.size_auto.isChecked() else self.size_spin.value())
+        return self._submit(b, text, target, self.font_combo.currentData(),
+                            None if self.size_auto.isChecked()
+                            else self.size_spin.value())
 
-    def commit_move(self, idx: int, target: pymupdf.Rect) -> None:
+    @_safe_slot
+    def commit_move(self, idx, target: pymupdf.Rect) -> None:
         """Перемещение мышью: фиксируется сразу, текст встаёт на новое место."""
-        if not self.doc or idx < 0 or idx >= len(self.blocks):
+        if not self.doc or not isinstance(idx, int) or not 0 <= idx < len(self.blocks):
             return
         old = self.blocks[idx]
         if self.overlay is not None:
             # Набранный текст не выбрасываем: применяем его до перемещения,
             # затем ищем сдвинутый блок заново (страница перерисована).
-            self.apply_edit()
+            if not self.apply_edit():
+                return
             idx = next((i for i, b in enumerate(self.blocks)
                         if abs(b.rect.x0 - old.rect.x0) < 1
                         and abs(b.rect.y0 - old.rect.y0) < 1), None)
@@ -742,33 +1026,62 @@ class MainWindow(QMainWindow):
         self._submit(self.blocks[idx], self.blocks[idx].text, target)
 
     def undo(self) -> None:
+        """Ctrl+Z: при активном in-place редакторе — локальный undo текста
+        оверлея (QShortcut перехватывает клавишу); вне оверлея — undo
+        документа. Новый документ открывается ДО закрытия старого: сбой
+        сохраняет и текущий документ, и снимок, dirty не искажается."""
+        if self.overlay is not None:
+            self.overlay.document().undo()
+            return
         if not self.doc or not self._undo_stack:
             return
-        data = self._undo_stack.pop()
+        data = self._undo_stack[-1]
         try:
-            self.doc.doc.close()
-            self.doc.doc = pymupdf.open(stream=data, filetype="pdf")
+            nd = pymupdf.open(stream=data, filetype="pdf")
         except Exception as e:
             QMessageBox.critical(self, "PDF Editor", f"Не удалось отменить:\n{e}")
-            return
-        self._dirty = True
+            return  # снимок остаётся в стеке, документ не тронут
+        old = self.doc.doc
+        self.doc.doc = nd
+        old.close()
+        self._undo_stack.pop()
+        self._bump()
+        self._fam_cache = {}  # буферы шрифтов могли измениться
+        self._dirty = True    # состояние после undo — не сохранённый файл
+        self.cancel_edit()
+        self.page_idx = min(self.page_idx, self.doc.page_count - 1)
         self.select_page(self.page_idx)
-        self.thumbs.blockSignals(True)
-        for i in range(self.doc.page_count):
-            item = self.thumbs.item(i)
-            if item is not None:
-                item.setIcon(QIcon(QPixmap.fromImage(pixmap_to_qimage(self.doc.thumbnail_pixmap(i)))))
-        self.thumbs.blockSignals(False)
+        # Точечные обновления миниатюр: текущая страница сразу, страницы
+        # прошлых правок — лениво, по одному растру за тик.
+        self._refresh_thumb(self.page_idx)
+        self._thumb_stale |= {p for p in self._edited_pages
+                              if p != self.page_idx}
+        self._edited_pages.clear()
+        self._schedule_thumbs()
         self.info.setText("Отменено (Ctrl+Z)")
 
-    def closeEvent(self, event):
-        if self._dirty:
-            reply = QMessageBox.question(
-                self, "PDF Editor", "Есть несохранённые правки. Закрыть без сохранения?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
+    def closeEvent(self, event) -> None:
+        if self.ocr_worker is not None:
+            # QThread.terminate() запрещён: кооперативная отмена и
+            # отложенное закрытие после завершения воркера.
+            self.ocr_worker.cancel()
+            if not self._close_after_ocr:
+                self._close_after_ocr = True
+                self.statusBar().showMessage(
+                    "OCR отменяется — окно закроется автоматически…")
+                self._poll_close()
+            event.ignore()
+            return
+        self._close_after_ocr = False
+        if not self._prepare_document_change("закрытием"):
+            event.ignore()
+            return
         event.accept()
+
+    def _poll_close(self) -> None:
+        """Отложенное закрытие: ждём кооперативного завершения воркера."""
+        if self.ocr_worker is None:
+            self.statusBar().clearMessage()
+            self.close()
+            return
+        QTimer.singleShot(100, self._poll_close)

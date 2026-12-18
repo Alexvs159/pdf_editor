@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
@@ -10,10 +11,13 @@ import pymupdf
 
 app = QApplication(sys.argv)
 
-from window import BlockItem, MainWindow
+import ocr
+import window as _window
+from window import BlockItem, MainWindow, parse_page_ranges
 
 # Пример PDF создаём сами: в репозитории нет тестовых файлов (*.pdf в gitignore).
-SAMPLE = os.path.join(tempfile.mkdtemp(), "sample.pdf")
+TMP = tempfile.mkdtemp()
+SAMPLE = os.path.join(TMP, "sample.pdf")
 _doc = pymupdf.open()
 _page = _doc.new_page()
 _page.insert_textbox(pymupdf.Rect(72, 72, 400, 120), "Hello world test",
@@ -26,6 +30,70 @@ _page.insert_textbox(pymupdf.Rect(72, 320, 400, 380), "Second block for move",
 _doc.save(SAMPLE)
 _doc.close()
 
+# Двухстраничный пример (печать двух разных страниц) и пустой (0 страниц).
+TWO = os.path.join(TMP, "two.pdf")
+_d2 = pymupdf.open()
+_p1 = _d2.new_page()
+_p1.insert_text((72, 100), "PAGE ONE MARK", fontname="helv", fontsize=24)
+_p2 = _d2.new_page()
+_p2.insert_text((72, 100), "PAGE TWO MARK", fontname="helv", fontsize=24)
+_d2.save(TWO)
+_d2.close()
+
+EMPTY = os.path.join(TMP, "empty.pdf")
+
+
+def _write_empty_pdf(path: str) -> None:
+    """Минимальный корректный PDF без страниц (pymupdf не сохраняет 0 стр.)."""
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [] /Count 0 >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for n, body in enumerate(objs, start=1):
+        offsets.append(len(out))
+        out += f"{n} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_at = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_at}\n%%EOF\n").encode()
+    with open(path, "wb") as f:
+        f.write(bytes(out))
+
+
+_write_empty_pdf(EMPTY)
+
+# --- глушим модальные диалоги: ответы задаёт ANSWERS -----------------------
+ANSWERS = {"overlay": "default", "dirty": "discard", "generic": "yes"}
+ERRORS = []
+
+
+def _fake_question(*a, **k):
+    text = str(a[2] if len(a) > 2 else "")
+    if "не применённый текст" in text:  # _overlay_prompt
+        return {"apply": QMessageBox.StandardButton.Yes,
+                "discard": QMessageBox.StandardButton.No,
+                "cancel": QMessageBox.StandardButton.Cancel,
+                "default": QMessageBox.StandardButton.Yes}[ANSWERS["overlay"]]
+    if "несохранённые правки" in text:  # _dirty_prompt
+        return {"save": QMessageBox.StandardButton.Save,
+                "discard": QMessageBox.StandardButton.Discard,
+                "cancel": QMessageBox.StandardButton.Cancel}[ANSWERS["dirty"]]
+    return QMessageBox.StandardButton.Yes  # OCR поверх текста и пр.
+
+
+QMessageBox.question = _fake_question
+QMessageBox.information = lambda *a, **k: QMessageBox.StandardButton.Ok
+QMessageBox.critical = lambda *a, **k: (
+    ERRORS.append(str(a[2] if len(a) > 2 else "")),
+    QMessageBox.StandardButton.Ok)[1]
+QFileDialog.getSaveFileName = staticmethod(
+    lambda *a, **k: (os.path.join(TMP, "unused.pdf"), ""))
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: ("", ""))
 
 def is_bold(name: str) -> bool:
     return "bold" in name.lower()
@@ -241,15 +309,12 @@ back = [b for b in WIN.blocks if b.text.startswith(marker)][0]
 check("10. undo возвращает позицию", abs(back.rect.x0 - old.x0) < 1)
 
 # --- 11. сбой сохранения перехвачен; успешное снимает флаг «грязный»
-errors = []
-_saved_info = QMessageBox.information
-QMessageBox.critical = staticmethod(lambda *a, **k: errors.append(a[2] if len(a) > 2 else ""))
-QMessageBox.information = staticmethod(lambda *a, **k: None)
+err_before = len(ERRORS)
+saved = os.path.join(TMP, "saved.pdf")
 QFileDialog.getSaveFileName = staticmethod(
     lambda *a, **k: ("/nonexistent-xyz/x.pdf", ""))
 WIN.prompt_save()
-check("11. сбой сохранения перехвачен (приложение живо)", bool(errors))
-saved = os.path.join(os.path.dirname(SAMPLE), "saved.pdf")
+check("11. сбой сохранения перехвачен (приложение живо)", len(ERRORS) > err_before)
 QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (saved, ""))
 WIN.prompt_save()
 check("11. файл сохранён", os.path.exists(saved))
@@ -268,10 +333,8 @@ b12 = next(x for x in WIN.blocks if x.text.startswith("Second block"))
 sizes12 = [round(r["size"], 1) for line in b12.line_runs for r in line]
 check("12. размер применён без редактора", sizes12 and all(s == 20.0 for s in sizes12))
 check("12. правка помечена как несохранённая", WIN._dirty is True)
-QMessageBox.information = _saved_info
 
 # --- 13. печать: парсер диапазонов и постраничная печать в PDF-принтер
-from window import parse_page_ranges
 from PyQt6.QtPrintSupport import QPrinter
 
 check("13. парсер 1,3,5-7", parse_page_ranges("1,3,5-7", 10) == [0, 2, 4, 5, 6])
@@ -291,7 +354,7 @@ try:
 except ValueError:
     check("13. парсер мусор = ошибка", True)
 
-out_pdf = os.path.join(os.path.dirname(SAMPLE), "printed.pdf")
+out_pdf = os.path.join(TMP, "printed.pdf")
 printer = QPrinter(QPrinter.PrinterMode.HighResolution)
 printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
 printer.setOutputFileName(out_pdf)
@@ -302,10 +365,9 @@ check("13. страница — отрисованный растр",
       all(len(printed[i].get_images()) == 1
           and any(px < 200 for px in printed[i].get_pixmap().samples)
           for i in (0, 1)))
+printed.close()
 
 # --- 15. OCR: диалог настроек и запуск с fake-провайдером
-import ocr
-import window as _window
 from window import OcrSettingsDialog
 
 cfg15 = ocr.OcrConfig("http://fake", "fake-model", "fake-key", "")
@@ -314,8 +376,10 @@ check("15. диалог настроек заполнен из конфига", 
 
 
 class _FakeOcr:
-    def __init__(self, cfg):
+    """Fake-клиент: run_page_ocr передаёт (cfg, cancel-flag) — контракт."""
+    def __init__(self, cfg, flag=None):
         self.cfg = cfg
+        self.flag = flag
 
     def transcribe_crop(self, png: bytes) -> tuple[str, dict]:
         return "OCR fake text", {}
@@ -324,14 +388,6 @@ class _FakeOcr:
 ocr.OcrClient = _FakeOcr
 _orig_load = _window.load_ocr_config
 _window.load_ocr_config = lambda: cfg15
-_orig_question, _orig_info, _orig_crit = (
-    QMessageBox.question, QMessageBox.information, QMessageBox.critical)
-QMessageBox.question = staticmethod(
-    lambda *a, **k: QMessageBox.StandardButton.Yes)
-QMessageBox.information = staticmethod(
-    lambda *a, **k: QMessageBox.StandardButton.Ok)
-QMessageBox.critical = staticmethod(
-    lambda *a, **k: QMessageBox.StandardButton.Ok)
 
 WIN.thumbs.setCurrentRow(0)
 WIN.run_ocr([0])
@@ -348,10 +404,6 @@ check("15. действия OCR включены снова", WIN.act_ocr_page.i
 WIN.undo()
 check("15. undo убирает OCR-слой",
       not any("OCR fake text" in b.text for b in WIN.blocks))
-
-QMessageBox.question = _orig_question
-QMessageBox.information = _orig_info
-QMessageBox.critical = _orig_crit
 _window.load_ocr_config = _orig_load
 
 # --- 14. GTK-шум платформенной темы Qt подавлен (_quiet_gtk_log)
@@ -362,9 +414,11 @@ _gobj = ctypes.CDLL("libgobject-2.0.so.0")
 _glib.g_log.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p]
 _glib.g_log.restype = None
 
+
 def _gtk_noise():
     _gobj.g_object_unref(None)  # GLib-GObject-CRITICAL
     _glib.g_log(b"Gtk", 1 << 4, b"Could not load a pixbuf from icon theme.")
+
 
 def _capture2(fn):
     import tempfile
@@ -375,6 +429,7 @@ def _capture2(fn):
         os.dup2(saved, 2); os.close(saved)
         f.seek(0); out = f.read().decode(errors="replace"); f.close()
     return out
+
 
 noise_before = _capture2(_gtk_noise)
 _main._quiet_gtk_log()
@@ -392,7 +447,7 @@ for _x in (30, 150, 270):
 for _cx, _cy, _t in [(55, 50, "Cell A1"), (175, 50, "Cell A2"),
                      (55, 80, "Cell B1"), (175, 80, "Cell B2")]:
     _p.insert_text((_cx, _cy), _t, fontname="helv", fontsize=10)
-_tpath = os.path.join(os.path.dirname(SAMPLE), "table.pdf")
+_tpath = os.path.join(TMP, "table.pdf")
 _tbl.save(_tpath); _tbl.close()
 WT = _window.MainWindow(pdf_path=_tpath)
 WT.resize(1280, 860)
@@ -410,7 +465,7 @@ _ef = pymupdf.open()
 _ep = _ef.new_page()
 _ep.insert_font(fontname="dj", fontfile="/usr/share/fonts/TTF/DejaVuSans.ttf")
 _ep.insert_text((72, 100), "Exact face preview", fontname="dj", fontsize=12)
-_ef.save(FONTPDF := os.path.join(os.path.dirname(SAMPLE), "font.pdf"))
+_ef.save(FONTPDF := os.path.join(TMP, "font.pdf"))
 _ef.close()
 WF = _window.MainWindow(pdf_path=FONTPDF)
 WF.resize(1280, 860)
@@ -479,9 +534,280 @@ WIN.undo()
 check("17. undo восстановил после удаления",
       any(b.text == t17 for b in WIN.blocks))
 
-#OFFSCREEN: диалог подтверждения закрытия модален — подменяем на "Да".
-QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
-WIN.close()  # closeEvent покажет подтверждение несохранённых правок
+# ===========================================================================
+# Регрессии аудита GUI
+# ===========================================================================
+from document import OcrBlock
+
+# --- R1. cancel_edit сбрасывает overlay_idx/edit_rect; deselect — selected
+itemR = find_block(WIN.blocks[0].text[:10])
+WIN.start_edit(itemR)
+check("R1. start_edit привязывает оверлей к блоку",
+      WIN.overlay_idx is not None and WIN.edit_rect is not None)
+WIN.cancel_edit()
+check("R1. cancel_edit сбрасывает overlay_idx/edit_rect",
+      WIN.overlay_idx is None and WIN.edit_rect is None and WIN.overlay is None)
+WIN.start_edit(itemR)
+WIN.overlay.setPlainText("R1 SELECT TEST")
+WIN.scene.clearSelection()
+check("R1. deselect закрывает редактор и сбрасывает selected",
+      WIN.overlay is None and WIN.selected == -1)
+check("R1. deselect не применяет текст",
+      not any("R1 SELECT TEST" in b.text for b in WIN.blocks))
+
+# --- R2. сбой set_text: снимок/dirty/поколение откатываются, ввод жив
+itemR = find_block(WIN.blocks[0].text[:10])
+WIN.start_edit(itemR)
+WIN.overlay.setPlainText("ROLLBACK TEST")
+stack_before = len(WIN._undo_stack)
+dirty_before = WIN._dirty
+gen_before = WIN._generation
+doc_obj = WIN.doc.doc
+
+
+def _boom(*a, **k):
+    raise RuntimeError("сбой модели")
+
+
+WIN.doc.set_text = _boom
+applied = WIN.apply_edit()
+del WIN.doc.set_text
+check("R2. сбой правки не применён (apply_edit False)", applied is False)
+check("R2. GUI-снимок откатился", len(WIN._undo_stack) == stack_before)
+check("R2. dirty не изменился", WIN._dirty == dirty_before)
+check("R2. поколение не изменилось", WIN._generation == gen_before)
+check("R2. ввод не потерян (оверлей с набранным текстом)",
+      WIN.overlay is not None and "ROLLBACK TEST" in WIN._overlay_text())
+check("R2. текст не попал в документ",
+      not any("ROLLBACK TEST" in b.text for b in WIN.blocks))
+check("R2. ошибка правки показана", any("сбой модели" in e for e in ERRORS))
+WIN.cancel_edit()
+
+# --- R3. сбой undo: документ и снимок сохранены, dirty корректен
+WIN._undo_stack.append(b"corrupt-not-a-pdf")
+stack_before = len(WIN._undo_stack)
+doc_obj = WIN.doc.doc
+dirty_before = WIN._dirty
+WIN.undo()
+check("R3. сбой undo сохраняет документ", WIN.doc.doc is doc_obj)
+check("R3. снимок остался в стеке", len(WIN._undo_stack) == stack_before)
+check("R3. dirty не искажён при сбое undo", WIN._dirty == dirty_before)
+WIN._undo_stack.pop()  # убрать мусорный снимок
+
+# --- R4. Ctrl+Z при активном оверлее — локальный undo текста
+# (набор как при печати: вставка через курсор создаёт undo-шаги,
+# в отличие от setPlainText, который сбрасывает стек документа)
+itemR = find_block(WIN.blocks[0].text[:10])
+WIN.start_edit(itemR)
+orig_text = WIN.blocks[WIN.overlay_idx].text
+from PyQt6.QtGui import QTextCursor
+_cur = WIN.overlay.textCursor()
+_cur.movePosition(QTextCursor.MoveOperation.End)
+_cur.insertText("\nLOCAL UNDO MARK")
+check("R4. набор дошёл до оверлея", "LOCAL UNDO MARK" in WIN._overlay_text())
+stack_before = len(WIN._undo_stack)
+doc_obj = WIN.doc.doc
+for _ in range(12):
+    if WIN._overlay_text() == orig_text:
+        break
+    WIN.undo()
+check("R4. Ctrl+Z в оверлее вернул исходный текст локально",
+      WIN.overlay is not None and WIN._overlay_text() == orig_text)
+check("R4. документальный undo не тронут",
+      WIN.doc.doc is doc_obj and len(WIN._undo_stack) == stack_before)
+check("R4. документ не изменился",
+      not any("LOCAL UNDO MARK" in b.text for b in WIN.blocks))
+WIN.cancel_edit()
+
+# --- R5. OCR-результат устаревшего поколения отклоняется
+class _StubWorker:
+    def __init__(self, gen):
+        self.generation = gen
+
+    def cancel(self):
+        pass
+
+    def wait(self, *a, **k):
+        return True
+
+
+stale_block = OcrBlock(rect=pymupdf.Rect(0, 0, 100, 20),
+                       text="STALE OCR MARK", size=10.0,
+                       lines=[pymupdf.Rect(0, 0, 100, 20)])
+WIN.ocr_worker = _StubWorker(WIN._generation + 1000)
+stack_before = len(WIN._undo_stack)
+dirty_before = WIN._dirty
+WIN._ocr_done([(0, [stale_block])])
+WIN.ocr_worker = None
+check("R5. устаревший OCR не вставлен",
+      not any("STALE OCR MARK" in b.text for b in WIN.blocks))
+check("R5. состояние при отклонённом OCR не изменилось",
+      len(WIN._undo_stack) == stack_before and WIN._dirty == dirty_before)
+
+# --- R6. правка во время реального OCR → результат отклонён
+cfgO = ocr.OcrConfig("http://fake", "fake-model", "fake-key", "")
+_window.load_ocr_config = lambda: cfgO
+WIN.run_ocr([0])
+wO = WIN.ocr_worker
+WIN._bump()  # «правка» во время OCR: поколение изменилось
+wO.wait()
+QApplication.processEvents()
+check("R6. OCR-результат после правки отклонён",
+      not any("OCR fake text" in b.text for b in WIN.blocks))
+check("R6. воркер освобождён", WIN.ocr_worker is None)
+_window.load_ocr_config = _orig_load
+
+# --- R7. кэш шрифтов сбрасывается при смене документа
+WIN._fam_cache = {"probe": "fam"}
+WIN.open_pdf(SAMPLE)
+check("R7. кэш шрифтов сброшен при открытии документа", WIN._fam_cache is None)
+
+# --- R8. миниатюры ленивые: растр — по тикам, не всё сразу
+check("R8. миниатюра не отрисована до тика событий",
+      WIN.thumbs.item(0).icon().isNull())
+for _ in range(6):
+    app.processEvents()
+check("R8. миниатюра отрисована лениво по тикам",
+      not WIN.thumbs.item(0).icon().isNull())
+
+# --- R9. точечные обновления миниатюр после правки и undo
+itemR = find_block(WIN.blocks[0].text[:10])
+WIN.start_edit(itemR)
+WIN.overlay.setPlainText("THUMB MARK A")
+WIN.apply_edit()
+check("R9. правка обновила миниатюру точечно",
+      WIN.page_idx not in WIN._thumb_stale and WIN.page_idx in WIN._edited_pages)
+WIN.undo()
+check("R9. после undo _edited_pages очищен, миниатюра обновлена",
+      WIN._edited_pages == set() and WIN.page_idx not in WIN._thumb_stale)
+check("R9. undo вернул документ", not any("THUMB MARK A" in b.text for b in WIN.blocks))
+
+# --- R10. dirty-гвард открытия: сбой не трогает документ, успех — с сохранением
+itemR = find_block(WIN.blocks[0].text[:10])
+WIN.start_edit(itemR)
+WIN.overlay.setPlainText("DIRTY OPEN MARK")
+ANSWERS["overlay"] = "apply"
+WIN.apply_edit()
+ANSWERS["overlay"] = "default"
+check("R10. правка сделала документ dirty", WIN._dirty is True)
+doc_before = WIN.doc
+err_before = len(ERRORS)
+WIN.open_pdf("/nonexistent-xyz/no.pdf")
+check("R10. сбой открытия показан", len(ERRORS) > err_before)
+check("R10. сбой открытия не обнуляет документ/состояние",
+      WIN.doc is doc_before and WIN._dirty is True and bool(WIN._undo_stack))
+check("R10. миниатюры/шрифты не пересозданы", WIN.thumbs.count() == 1)
+err_before = len(ERRORS)
+WIN.open_pdf(EMPTY)
+check("R10. файл без страниц отклонён",
+      len(ERRORS) > err_before and WIN.doc is doc_before)
+dirty_saved = os.path.join(TMP, "dirty_saved.pdf")
+QFileDialog.getSaveFileName = staticmethod(
+    lambda *a, **k: (dirty_saved, ""))
+ANSWERS["dirty"] = "save"
+WIN.open_pdf(SAMPLE)
+ANSWERS["dirty"] = "discard"
+check("R10. открытие с сохранением прошло: новый документ, чистое состояние",
+      WIN.doc is not doc_before and WIN._dirty is False and WIN._undo_stack == []
+      and WIN.page_idx == 0 and bool(WIN.blocks))
+_dchk = pymupdf.open(dirty_saved)
+check("R10. правки сохранены в файл перед открытием",
+      "DIRTY OPEN MARK" in _dchk[0].get_text())
+_dchk.close()
+
+# --- R11. активный оверлей: сохранение применяет набранный текст
+itemR = find_block(WIN.blocks[0].text[:10])
+WIN.start_edit(itemR)
+WIN.overlay.setPlainText(WIN.blocks[WIN.overlay_idx].text + "\nOVERLAY SAVE MARK")
+ANSWERS["overlay"] = "apply"
+osave = os.path.join(TMP, "overlay_saved.pdf")
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (osave, ""))
+saved_ok = WIN.prompt_save()
+ANSWERS["overlay"] = "default"
+check("R11. сохранение с активным оверлеем прошло", saved_ok is True)
+check("R11. набранный текст применён и попал в файл",
+      WIN.overlay is None and "OVERLAY SAVE MARK" in pymupdf.open(osave)[0].get_text())
+check("R11. dirty снят после сохранения", WIN._dirty is False)
+
+# --- R12. активный оверлей: закрытие спрашивает и применяет
+itemR = find_block(WIN.blocks[0].text[:10])
+WIN.start_edit(itemR)
+WIN.overlay.setPlainText("OVERLAY CLOSE MARK")
+ANSWERS["overlay"] = "apply"
+ANSWERS["dirty"] = "discard"
+WIN.close()
+ANSWERS["overlay"] = "default"
+check("R12. close применил оверлей и закрыл окно",
+      WIN.overlay is None and not WIN.isVisible())
+check("R12. набранный текст в документе",
+      any("OVERLAY CLOSE MARK" in b.text for b in WIN.blocks))
+WIN.show()
+WIN.undo()
+check("R12. undo после повторного открытия окна работает",
+      not any("OVERLAY CLOSE MARK" in b.text for b in WIN.blocks))
+
+# --- R13. печать двух разных страниц (newPage + нет потерь контента)
+W2 = _window.MainWindow(pdf_path=TWO)
+W2.resize(1280, 860)
+out2 = os.path.join(TMP, "printed_two.pdf")
+printer2 = QPrinter(QPrinter.PrinterMode.HighResolution)
+printer2.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+printer2.setOutputFileName(out2)
+W2.print_pages_to(printer2, [0, 1])
+pd2 = pymupdf.open(out2)
+check("R13. напечатаны обе страницы", len(pd2) == 2)
+check("R13. страницы различаются (newPage работает)",
+      pd2[0].get_pixmap().samples != pd2[1].get_pixmap().samples)
+check("R13. обе страницы — растровые", all(len(pd2[i].get_images()) == 1
+                                           for i in (0, 1)))
+check("R13. обе страницы содержат тёмный растр (текст отрисован)",
+      all(any(px < 100 for px in pd2[i].get_pixmap().samples) for i in (0, 1)))
+pd2.close()
+
+# --- R14. закрытие окна при работающем OCR: кооперативная отмена +
+#          отложенное закрытие, без terminate
+class _BlockingOcr:
+    def __init__(self, cfg, flag=None):
+        self.cfg = cfg
+        self.flag = flag
+
+    def transcribe_crop(self, png: bytes) -> tuple[str, dict]:
+        # ждём отмены, но не вечно (страховка теста)
+        for _ in range(4000):
+            if self.flag is not None and self.flag.is_set():
+                return "CANCELLED OCR MARK", {}
+            time.sleep(0.005)
+        return "CANCELLED OCR MARK", {}
+
+
+_window.load_ocr_config = lambda: cfgO
+ocr.OcrClient = _BlockingOcr
+WIN.thumbs.setCurrentRow(0)
+WIN.run_ocr([0])
+wk = WIN.ocr_worker
+check("R14. OCR-воркер запущен для теста закрытия", wk is not None)
+WIN.close()
+check("R14. кооперативная отмена выставлена (cancel_event)",
+      wk._cancel.is_set())
+check("R14. окно отложило закрытие, воркер жив", WIN.isVisible() and wk.isRunning())
+deadline = time.time() + 20
+while WIN.ocr_worker is not None and time.time() < deadline:
+    app.processEvents()
+    time.sleep(0.02)
+check("R14. воркер завершился кооперативно (не terminate)",
+      WIN.ocr_worker is None and wk.isFinished() and not wk.isRunning())
+while WIN.isVisible() and time.time() < deadline:
+    app.processEvents()
+    time.sleep(0.02)
+check("R14. отложенное закрытие выполнилось", not WIN.isVisible())
+check("R14. отменённый OCR ничего не вставил",
+      not any("CANCELLED OCR MARK" in b.text for b in WIN.blocks))
+check("R14. отмена показана как прерывание OCR",
+      any("OCR прерван" in e for e in ERRORS))
+_window.load_ocr_config = _orig_load
+
+# финальное закрытие: ответы уже заглушки (сброс правок без сохранения)
+WIN.close()
 
 print()
 print("Ошибка" if failures else "Все смоки пройдены", failures or "")

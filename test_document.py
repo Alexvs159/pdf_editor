@@ -10,6 +10,15 @@ import ocr
 from document import OcrBlock, PdfDocument, _base14_key
 
 
+def _system_font(filename: str) -> str | None:
+    for root in ("/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu",
+                 "C:\\Windows\\Fonts", "/System/Library/Fonts/Supplemental"):
+        path = os.path.join(root, filename)
+        if os.path.exists(path):
+            return path
+    return None
+
+
 def make_pdf(path: str) -> None:
     doc = pymupdf.open()
     page = doc.new_page()  # A4
@@ -307,7 +316,12 @@ def test_cyrillic_embedded_stable() -> None:
         pdf = os.path.join(d, "t.pdf")
         doc = pymupdf.open()
         page = doc.new_page()
-        buf = open("/usr/share/fonts/TTF/DejaVuSans.ttf", "rb").read()
+        font_path = _system_font("DejaVuSans.ttf") or _system_font("arial.ttf")
+        if not font_path:
+            print("test_cyrillic_embedded_stable: skipped (нет Unicode TTF)")
+            return
+        with open(font_path, "rb") as font_file:
+            buf = font_file.read()
         page.insert_font(fontname="EdFDejaVu", fontbuffer=buf)
         page.insert_text((72, 100.0), "Счёт: кириллица Тест 123",
                          fontname="EdFDejaVu", fontsize=12)
@@ -482,10 +496,10 @@ def test_mixed_sizes_roundtrip() -> None:
 def test_cyrillic_embedded_mixed() -> None:
     """Кириллица на встроенных TTF (обычный + жирный в одной строке):
     3 повторные правки сохраняют начертания и позиции обоих спанов."""
-    regular = "/usr/share/fonts/TTF/DejaVuSans.ttf"
-    bold = "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
-    if not (os.path.exists(regular) and os.path.exists(bold)):
-        print("test_cyrillic_embedded_mixed: skipped (нет DejaVu)")
+    regular = _system_font("DejaVuSans.ttf") or _system_font("arial.ttf")
+    bold = _system_font("DejaVuSans-Bold.ttf") or _system_font("arialbd.ttf")
+    if not regular or not bold:
+        print("test_cyrillic_embedded_mixed: skipped (нет Unicode TTF)")
         return
     with tempfile.TemporaryDirectory() as d:
         pdf, out = os.path.join(d, "t.pdf"), os.path.join(d, "o.pdf")
@@ -734,7 +748,11 @@ def test_embedded_font_buffer() -> None:
         path = os.path.join(d, "t.pdf")
         doc = pymupdf.open()
         pg = doc.new_page()
-        pg.insert_font(fontname="dj", fontfile="/usr/share/fonts/TTF/DejaVuSans.ttf")
+        font_path = _system_font("DejaVuSans.ttf") or _system_font("arial.ttf")
+        if not font_path:
+            print("test_embedded_font_buffer: skipped (нет Unicode TTF)")
+            return
+        pg.insert_font(fontname="dj", fontfile=font_path)
         pg.insert_text((72, 100), "DejaVu embedded", fontname="dj", fontsize=12)
         pg.insert_text((72, 130), "Base14 helv", fontname="helv", fontsize=12)
         doc.save(path)
@@ -828,13 +846,17 @@ def test_ocr_edit_clears_raster() -> None:
         # Новый текст видим (не невидимый слой).
         spans = [s for b in pg.get_text("dict")["blocks"] if b["type"] == 0
                  for l in b["lines"] for s in l["spans"]]
-        assert any("replaced text" in s["text"] and s["char_flags"] != 0
+        assert any("replaced text" in s["text"] and s["char_flags"] & 0b11000
                    for s in spans)
         # Растр в зоне блока очищен, вне зоны картинка цела.
         r = pg.get_pixmap()
         def px(x: float, y: float) -> tuple:
             return tuple(r.pixel(int(x), int(y))[:3])
         bbox = block.rect
+        assert any(tuple(r.pixel(x, y)[:3]) == (255, 255, 255)
+                   for y in range(int(bbox.y0), int(bbox.y1))
+                   for x in range(int(bbox.x0), int(bbox.x1))), \
+            "фон под старым текстом не очищен"
         assert px((bbox.x0 + bbox.x1) / 2, bbox.y0 + 2) != (200, 30, 30), \
             "растровый текст не затёрт"
         assert px(bbox.x1 + 10, (bbox.y0 + bbox.y1) / 2) == (200, 30, 30), \
@@ -843,20 +865,15 @@ def test_ocr_edit_clears_raster() -> None:
 
 
 def test_ocr_page_abort_policy() -> None:
-    with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "t.pdf")
-        _ocr_pdf(path)
-        doc = PdfDocument(path)
-        _reset_fake(fail_all=True)
-        cfg = ocr.OcrConfig("http://x", "m", "k", "")
-        try:
-            ocr.run_page_ocr(cfg, _ocr_raster(), _OCR_ZOOM, max_workers=1)
-        except ocr.OcrError:
-            pass
-        else:
-            raise AssertionError("ошибка не поднялась")
-        assert doc.blocks(0) == [], "страница не тронута при сбое"
-        print("test_ocr_page_abort_policy: ok")
+    _reset_fake(fail_all=True)
+    cfg = ocr.OcrConfig("http://x", "m", "k", "")
+    try:
+        ocr.run_page_ocr(cfg, _ocr_raster(), _OCR_ZOOM, max_workers=1)
+    except ocr.OcrError:
+        pass
+    else:
+        raise AssertionError("ошибка не поднялась")
+    print("test_ocr_page_abort_policy: ok")
 
 
 def test_ocr_rule_barrier() -> None:
@@ -911,8 +928,14 @@ def test_ocr_parse_reply() -> None:
     assert t == "x" and s == {"serif": True}
     t, s = ocr._parse_reply("просто текст")
     assert t == "просто текст" and s == {}
-    t, s = ocr._parse_reply('{"no_text": 1}')
-    assert s == {}
+    for bad in ('{"no_text": 1}', '{"text": "x", "bold": "false"}',
+                '[]'):
+        try:
+            ocr._parse_reply(bad)
+        except ocr.OcrError:
+            pass
+        else:
+            raise AssertionError(f"невалидная схема принята как текст: {bad}")
     print("test_ocr_parse_reply: ok")
 
 
@@ -966,6 +989,165 @@ def test_ocr_style_heuristics() -> None:
     print("test_ocr_style_heuristics: ok")
 
 
+def test_edit_failure_rolls_back() -> None:
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.pdf")
+        make_pdf(path)
+        doc = PdfDocument(path)
+        before = doc.doc[0].get_text()
+        with mock.patch.object(pymupdf.Page, "insert_text",
+                               side_effect=RuntimeError("injected insert failure")):
+            try:
+                doc.set_text(0, doc.blocks(0)[0], "must not survive")
+            except RuntimeError as e:
+                assert "injected" in str(e)
+            else:
+                raise AssertionError("ошибка вставки не поднялась")
+        assert doc.doc[0].get_text() == before
+        assert "must not survive" not in doc.doc[0].get_text()
+        out = os.path.join(d, "saved.pdf")
+        doc.save_as(out)
+        assert pymupdf.open(out)[0].get_text() == before
+        print("test_edit_failure_rolls_back: ok")
+
+
+def test_redaction_overlap_rejected() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.pdf")
+        make_pdf(path)
+        doc = PdfDocument(path)
+        block = doc.blocks(0)[0]
+        origin = block.line_runs[0][0]["origin"]
+        doc.doc[0].insert_text((origin[0] + 1, origin[1]), "FOREIGN",
+                               fontname="helv", fontsize=12)
+        before = doc.doc[0].get_text()
+        try:
+            doc.set_text(0, block, "replacement")
+        except ValueError as e:
+            assert "пересекается" in str(e)
+        else:
+            raise AssertionError("redaction-коллизия не отклонена")
+        assert doc.doc[0].get_text() == before
+        print("test_redaction_overlap_rejected: ok")
+
+
+def test_html_override_and_bold_italic() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.pdf")
+        doc = pymupdf.open()
+        doc.new_page().insert_text((72, 100), "latin", fontname="helv", fontsize=12)
+        doc.save(path)
+        doc.close()
+        ed = PdfDocument(path)
+        ed.set_text(0, ed.blocks(0)[0], "Жирный курсив",
+                    font_choice="tibi", font_size=18)
+        spans = [s for b in ed.doc[0].get_text("dict")["blocks"] if b["type"] == 0
+                 for line in b["lines"] for s in line["spans"]]
+        assert "Жирный курсив" in ed.doc[0].get_text()
+        assert spans and all(abs(s["size"] - 18) < 0.1 for s in spans), spans
+        assert spans and all("Bold" in s["font"] and "Italic" in s["font"]
+                             for s in spans), spans
+        print("test_html_override_and_bold_italic: ok")
+
+
+def test_subset_font_fallback() -> None:
+    font_path = _system_font("DejaVuSans.ttf") or _system_font("arial.ttf")
+    if not font_path:
+        print("test_subset_font_fallback: skipped (нет Unicode TTF)")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.pdf")
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_font(fontname="sub", fontfile=font_path)
+        page.insert_text((72, 100), "A", fontname="sub", fontsize=12)
+        doc.subset_fonts()
+        doc.save(path)
+        doc.close()
+        ed = PdfDocument(path)
+        ed.set_text(0, ed.blocks(0)[0], "Ж не входит в subset")
+        assert "Ж не входит в subset" in ed.doc[0].get_text()
+        print("test_subset_font_fallback: ok")
+
+
+def test_ocr_line_origins_and_apply_rollback() -> None:
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.pdf")
+        _ocr_pdf(path)
+        doc = PdfDocument(path)
+        block = OcrBlock(
+            rect=pymupdf.Rect(50, 60, 200, 100), text="one\ntwo", size=12,
+            lines=[pymupdf.Rect(50, 60, 150, 76),
+                   pymupdf.Rect(90, 82, 200, 98)])
+        doc.apply_ocr(0, [block])
+        spans = [s for b in doc.doc[0].get_text("dict")["blocks"] if b["type"] == 0
+                 for line in b["lines"] for s in line["spans"]]
+        by_text = {s["text"].strip(): s for s in spans}
+        assert abs(by_text["one"]["origin"][0] - 50) < 0.1, by_text
+        assert abs(by_text["two"]["origin"][0] - 90) < 0.1, by_text
+        before = doc.doc[0].get_text()
+        with mock.patch.object(pymupdf.Page, "insert_text", return_value=-1):
+            try:
+                doc.apply_ocr(0, [OcrBlock(
+                    rect=pymupdf.Rect(50, 150, 200, 180), text="bad", size=12,
+                    lines=[pymupdf.Rect(50, 150, 200, 180)])])
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("rc=-1 OCR не поднял ошибку")
+        assert doc.doc[0].get_text() == before
+        print("test_ocr_line_origins_and_apply_rollback: ok")
+
+
+def test_atomic_full_save_preserves_original() -> None:
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.pdf")
+        make_pdf(path)
+        original = open(path, "rb").read()
+        ed = PdfDocument(path)
+        snapshot = ed.doc.tobytes()
+        ed.doc.close()
+        ed.doc = pymupdf.open(stream=snapshot, filetype="pdf")
+
+        def fail_save(_self, filename, *args, **kwargs):
+            with open(filename, "wb") as out:
+                out.write(b"broken")
+            raise OSError("injected disk failure")
+
+        with mock.patch.object(pymupdf.Document, "save", autospec=True,
+                               side_effect=fail_save):
+            try:
+                ed.save_as(path)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("ошибка полной записи не поднялась")
+        assert open(path, "rb").read() == original
+        assert not [name for name in os.listdir(d)
+                    if name.startswith(".pdf-editor-")]
+        print("test_atomic_full_save_preserves_original: ok")
+
+
+def test_explicit_blank_line_layout() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.pdf")
+        doc = pymupdf.open()
+        doc.new_page().insert_text((72, 100), "one", fontname="helv", fontsize=12)
+        doc.save(path)
+        doc.close()
+        ed = PdfDocument(path)
+        ed.set_text(0, ed.blocks(0)[0], "one\n\nthree")
+        words = {w[4]: w for w in ed.doc[0].get_text("words")}
+        assert words["three"][3] - words["one"][3] >= 20, words
+        print("test_explicit_blank_line_layout: ok")
+
+
 if __name__ == "__main__":
     test_blocks()
     test_edit_roundtrip()
@@ -1002,5 +1184,12 @@ if __name__ == "__main__":
     test_ocr_parse_reply()
     test_ocr_style_mapping()
     test_ocr_style_heuristics()
+    test_edit_failure_rolls_back()
+    test_redaction_overlap_rejected()
+    test_html_override_and_bold_italic()
+    test_subset_font_fallback()
+    test_ocr_line_origins_and_apply_rollback()
+    test_atomic_full_save_preserves_original()
+    test_explicit_blank_line_layout()
     print("ALL OK")
     sys.exit(0)

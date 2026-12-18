@@ -1,6 +1,9 @@
 """Модель PDF-редактора: рендер, блоки текста, правка блоков. Без GUI."""
 import difflib
 import html as _html
+import os
+import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 
 import pymupdf
@@ -175,6 +178,30 @@ class PdfDocument:
     def __init__(self, path: str):
         self.path = path
         self.doc = pymupdf.open(path)
+        self._table_cache_doc = self.doc
+        self._table_cache: dict[int, list[pymupdf.Rect]] = {}
+
+    def _sync_table_cache(self) -> None:
+        if self.doc is not self._table_cache_doc:
+            self._table_cache_doc = self.doc
+            self._table_cache.clear()
+
+    def _atomic(self, operation) -> None:
+        snapshot = self.doc.tobytes()
+        try:
+            operation()
+        except Exception as edit_error:
+            try:
+                restored = pymupdf.open(stream=snapshot, filetype="pdf")
+            except Exception as restore_error:
+                raise RuntimeError(
+                    f"Ошибка правки ({edit_error}); не удалось восстановить "
+                    f"документ ({restore_error})") from edit_error
+            old = self.doc
+            self.doc = restored
+            old.close()
+            self._sync_table_cache()
+            raise
 
     @property
     def page_count(self) -> int:
@@ -190,11 +217,15 @@ class PdfDocument:
         """Ячейки всех таблиц страницы (find_tables по линиям сетки).
         use_layout=False: детектор линий без гейта layout-анализа — тот
         пропускает реальные таблицы (ломающее изменение pymupdf 1.28)."""
-        try:
-            tables = page.find_tables(use_layout=False).tables
-        except Exception:  # find_tables может упасть на повреждённой странице
-            return []
-        return [pymupdf.Rect(c) for t in tables for c in t.cells if c]
+        self._sync_table_cache()
+        if page.number not in self._table_cache:
+            try:
+                tables = page.find_tables(use_layout=False).tables
+            except Exception:  # find_tables может упасть на повреждённой странице
+                tables = []
+            self._table_cache[page.number] = [
+                pymupdf.Rect(c) for t in tables for c in t.cells if c]
+        return self._table_cache[page.number]
 
     def blocks(self, idx: int) -> list[TextBlock]:
         page = self.doc[idx]
@@ -226,14 +257,14 @@ class PdfDocument:
             lines = []
             for line in b["lines"]:
                 runs = []
-                inv = True
                 spans = line["spans"]
+                inv = not any(s["char_flags"] & 0b11000 for s in spans)
                 for j, s in enumerate(spans):
-                    if s["char_flags"] & 0b11000:
-                        inv = False
                     c = s["color"]
-                    t = s["text"].replace("\xa0", " ")
-                    if j == len(spans) - 1:
+                    t = s["text"]
+                    if inv or s["font"].startswith(("EdF", "OcrF")):
+                        t = t.replace("\xa0", " ")
+                    if inv and j == len(spans) - 1:
                         # Хвостовые пробелы последнего спана — добивка
                         # ширины OCR-строки до растра (apply_ocr).
                         t = t.rstrip()
@@ -312,16 +343,25 @@ class PdfDocument:
                     return buf
         return None
 
-    def _page_font_buffers(self, page) -> dict[str, bytes]:
+    def _page_font_buffers(self, page, font_names=None) -> dict[str, bytes]:
         """Буферы встроенных шрифтов страницы. Снимок ДО redaction:
         MuPDF может удалить ресурс шрифта, если красактом вырезан весь
         его текст — тогда буфер уже не получить. Ключи — очищенное имя
         и нормализованное (без пробелов/дефисов): внутреннее имя спана
         может отличаться от /BaseFont ('DejaVuSans' vs 'DejaVu Sans Book')."""
+        wanted = None
+        if font_names is not None:
+            wanted = {_clean_font_name(n).lower().replace(" ", "").replace("-", "")
+                      for n in font_names if n}
         out: dict[str, bytes] = {}
         for row in page.get_fonts(full=True):
             xref, ext, _ftype, basefont, _ref, _enc = row[:6]
             if ext == "n/a":
+                continue
+            normalized = _clean_font_name(basefont).lower().replace(" ", "").replace("-", "")
+            if wanted is not None and not any(
+                    normalized.startswith(n) or n.startswith(normalized)
+                    for n in wanted):
                 continue
             _n, _e, _t, buf = self.doc.extract_font(xref)
             if not buf:
@@ -331,13 +371,58 @@ class PdfDocument:
                 out.setdefault(k, buf)
         return out
 
+    @staticmethod
+    def _check_redaction_collision(page, block: TextBlock) -> None:
+        own = Counter()
+        for runs in block.line_runs or []:
+            for run in runs:
+                origin = run.get("origin", ())
+                if len(origin) == 2:
+                    own[(round(origin[0], 2), round(origin[1], 2),
+                         run["font"], run["text"])] += 1
+        for other in page.get_text("dict")["blocks"]:
+            if other["type"] != 0:
+                continue
+            for line in other["lines"]:
+                for span in line["spans"]:
+                    overlap = block.rect & pymupdf.Rect(span["bbox"])
+                    if overlap.is_empty or overlap.width <= 0 or overlap.height <= 0:
+                        continue
+                    text = span["text"]
+                    invisible = not span["char_flags"] & 0b11000
+                    if invisible or span["font"].startswith(("EdF", "OcrF")):
+                        text = text.replace("\xa0", " ")
+                    if invisible:
+                        text = text.rstrip()
+                    origin = span["origin"]
+                    key = (round(origin[0], 2), round(origin[1], 2),
+                           span["font"], text)
+                    if own[key]:
+                        own[key] -= 1
+                        continue
+                    raise ValueError(
+                        "Правка отклонена: область блока пересекается с другим текстом")
+
     def set_text(self, idx: int, block: TextBlock, new_text: str,
                  font_choice: str | None = None,
                  font_size: float | None = None,
                  insert_rect: pymupdf.Rect | None = None) -> None:
+        self._check_redaction_collision(self.doc[idx], block)
+        self._atomic(lambda: self._set_text(
+            idx, block, new_text, font_choice, font_size, insert_rect))
+
+    def _set_text(self, idx: int, block: TextBlock, new_text: str,
+                  font_choice: str | None = None,
+                  font_size: float | None = None,
+                  insert_rect: pymupdf.Rect | None = None) -> None:
         page = self.doc[idx]
+        font_names = {block.font}
+        font_names.update(r["font"] for runs in block.line_runs or [] for r in runs)
+        if font_choice and font_choice.startswith("emb:"):
+            font_names.add(font_choice[4:])
         # Буферы шрифтов — до красакта (см. _page_font_buffers).
-        font_buffers = self._page_font_buffers(page)
+        font_buffers = self._page_font_buffers(page, font_names)
+        self._table_cache.pop(idx, None)
         # Redaction всегда по исходному прямоугольнику блока. Для блоков
         # невидимого слоя (текстовый слой OCR поверх растра) дополнительно
         # затираем пиксели изображений под блоком — иначе растровый текст
@@ -439,7 +524,15 @@ class PdfDocument:
                 return "cjk", name  # явный CJK-выбор пользователя
             ref = emb_ref(name)
             if ref is not None:
-                return "emb", ref
+                try:
+                    font = font_objs.get(ref)
+                    if font is None:
+                        font = pymupdf.Font(fontbuffer=emb_bufs[ref])
+                        font_objs[ref] = font
+                    if all(font.has_glyph(ord(ch)) for ch in text):
+                        return "emb", ref
+                except Exception:
+                    pass  # неполный/повреждённый embedded — общий fallback
             if not text.isascii():
                 cjk = _cjk_font(text)
                 return ("cjk", cjk) if cjk else ("html", None)
@@ -462,13 +555,20 @@ class PdfDocument:
             parts = []
             for r in runs:
                 r_, g, b = r["color"]
-                f = _clean_font_name(r["font"]).lower()
-                extra = ("font-weight:bold;" if "bold" in f else
-                         "font-style:italic;" if ("italic" in f or "oblique" in f)
-                         else "")
+                font_name = override_font or r["font"]
+                key = _clean_font_name(font_name).lower()
+                family = pymupdf.Base14_fontdict.get(key, font_name)
+                face = _clean_font_name(family).lower()
+                extra = ""
+                if "bold" in face:
+                    extra += "font-weight:bold;"
+                if "italic" in face or "oblique" in face:
+                    extra += "font-style:italic;"
+                size = font_size or r["size"]
                 body = _html.escape(r["text"], quote=False)
                 parts.append(
-                    f'<span style="font-size:{r["size"]:.1f}pt;'
+                    f'<span style="font-size:{size:.1f}pt;'
+                    f'font-family:{_html.escape(family, quote=True)};'
                     f'color:rgb({r_*255:.0f},{g*255:.0f},{b*255:.0f});{extra}">'
                     f'{body}</span>')
             # white-space:pre — иначе Story схлопывает/съедает пробелы и
@@ -481,7 +581,7 @@ class PdfDocument:
             # строки = _story_inset(max size)). Redact-перестановка (как
             # раньше) удаляла соседние строки: MuPDF убирает любой текст, чей
             # bbox пересекает красакт-прямоугольник.
-            size = max(r["size"] for r in runs)
+            size = font_size or max(r["size"] for r in runs)
             ix, iy = _story_inset(size)
             x = runs[0]["x"]
             # Бокс не обрезаем по краю страницы: иначе Story усаживает
@@ -497,11 +597,12 @@ class PdfDocument:
                 box.x1 += 200  # вправо за край страницы — не перенос, а рост
                 box.y1 = min(box.y1 + 20, page.rect.y1)
             else:
-                page.insert_htmlbox(box, html, scale_low=0.0)
+                rc = page.insert_htmlbox(box, html, scale_low=0.0)
+                if isinstance(rc, tuple) and rc and rc[0] < 0:
+                    raise RuntimeError("Не удалось вставить строку: недостаточно места")
 
-        # shortcut: redaction применён до вставки; если вставка упадёт, блок
-        # уже пуст. Вызывающие (GUI) обязаны сохранить снимок до вызова;
-        # библиотечные вызовы без снимка теряют текст при сбое.
+        # Redaction идёт до вставки; обёртка set_text восстанавливает снимок
+        # документа при любой ошибке.
         # shortcut: переноса по ширине нет ни на одном пути (только "\\n").
         # htmlbox-строку шире страницы Story не переносит, а усаживает
         # (scale_low); на insert_text-пути строка уходит за правый край.
@@ -540,20 +641,37 @@ class PdfDocument:
                     x = r["x"] + run_width(kind, refname, r["text"], size)
 
     def save_as(self, path: str) -> None:
-        if path == self.path:
-            try:
-                self.doc.save(self.path, incremental=True,
-                              encryption=pymupdf.PDF_ENCRYPT_KEEP)
-            except Exception:
-                # Инкрементальная запись требует исходный файл: после undo
-                # документ открыт из памяти — сохраняем целиком.
-                self.doc.save(path)
+        try:
+            incremental = bool(self.doc.name) and os.path.samefile(path, self.doc.name)
+        except OSError:
+            incremental = False
+        if incremental:
+            self.doc.save(path, incremental=True,
+                          encryption=pymupdf.PDF_ENCRYPT_KEEP)
         else:
-            self.doc.save(path)
+            directory = os.path.dirname(os.path.abspath(path))
+            fd, tmp = tempfile.mkstemp(prefix=".pdf-editor-", suffix=".pdf",
+                                       dir=directory)
+            os.close(fd)
+            try:
+                self.doc.save(tmp)
+                if os.path.exists(path):
+                    os.chmod(tmp, os.stat(path).st_mode)
+                os.replace(tmp, path)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
         self.path = path
 
     def apply_ocr(self, idx: int, blocks: list[OcrBlock],
                   font_path: str | None = None) -> None:
+        if blocks:
+            self._atomic(lambda: self._apply_ocr(idx, blocks, font_path))
+
+    def _apply_ocr(self, idx: int, blocks: list[OcrBlock],
+                   font_path: str | None = None) -> None:
         """Невидимый текстовый слой по блокам OCR.
 
         Блоки вставляются через render_mode=3 (текст есть для поиска/копи
@@ -562,6 +680,7 @@ class PdfDocument:
         равномерно внутри bbox абзаца.
         """
         page = self.doc[idx]
+        self._table_cache.pop(idx, None)
         for b in blocks:
             ln_texts = [ln for ln in b.text.split("\n") if ln]
             if not ln_texts:
@@ -595,9 +714,11 @@ class PdfDocument:
             if len(ln_texts) == len(b.lines):
                 baselines = [r.y1 - 0.2 * b.size for r in b.lines]
                 widths = [r.width for r in b.lines]
+                origins = [r.x0 for r in b.lines]
             elif len(ln_texts) == 1:
                 baselines = [b.rect.y1 - 0.2 * b.size]
                 widths = [b.rect.width]
+                origins = [b.rect.x0]
             else:
                 y_first = b.rect.y0 + 0.75 * b.size
                 y_last = b.rect.y1 - 0.2 * b.size
@@ -605,10 +726,13 @@ class PdfDocument:
                 baselines = [y_first + i * step
                              for i in range(len(ln_texts))]
                 widths = [b.rect.width] * len(ln_texts)
-            for y, w, ln in zip(baselines, widths, ln_texts):
-                page.insert_text((b.rect.x0, y), pad(ln, w),
-                                 fontname=font_name, fontsize=b.size,
-                                 render_mode=3)
+                origins = [b.rect.x0] * len(ln_texts)
+            for x, y, w, ln in zip(origins, baselines, widths, ln_texts):
+                rc = page.insert_text((x, y), pad(ln, w),
+                                      fontname=font_name, fontsize=b.size,
+                                      render_mode=3)
+                if rc < 0:
+                    raise RuntimeError("Не удалось вставить строку OCR")
 
     def _ocr_font(self, page, text: str, style: dict,
                   font_path: str | None = None) -> tuple[str, bytes | None]:
@@ -618,14 +742,19 @@ class PdfDocument:
         вставляется видимым. Не-ASCII скрипты — системный TTF с шрифтовой
         поддержкой (буфер), CJK — reserved имена, ASCII — Base-14 по
         начертанию (bold/italic/serif/mono из OCR)."""
-        if any("\u0400" <= c <= "\u04FF" or "\u0370" <= c <= "\u03FF"
-               for c in text):
-            buf = _cyr_font_buffer(font_path)
-            page.insert_font(fontname="OcrFSil", fontbuffer=buf)
-            return "OcrFSil", buf
         cjk = _cjk_font(text)
         if cjk:
             return cjk, None
+        if not text.isascii():
+            buf = _cyr_font_buffer(font_path)
+            font = pymupdf.Font(fontbuffer=buf)
+            missing = sorted({c for c in text if c not in "\r\n\t"
+                              and not font.has_glyph(ord(c))})
+            if missing:
+                raise ValueError(
+                    "TTF для OCR не содержит символы: " + "".join(missing))
+            page.insert_font(fontname="OcrFSil", fontbuffer=buf)
+            return "OcrFSil", buf
         name = " ".join(k for k in ("serif", "mono", "bold", "italic")
                         if style.get(k))
         return _base14_key(name), None

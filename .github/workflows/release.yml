@@ -52,6 +52,7 @@ jobs:
           cp main.py theme.py window.py document.py ocr.py \
              AppDir/usr/share/pdf-editor/
           cp pdf-editor.desktop AppDir/usr/share/applications/
+          cp pdf-editor.desktop AppDir/
           cp icon.png AppDir/usr/share/icons/hicolor/256x256/apps/pdf-editor.png
           ln -s share/icons/hicolor/256x256/apps/pdf-editor.png AppDir/.DirIcon
           printf '%s\n' \
@@ -60,7 +61,12 @@ jobs:
             'exec "$HERE/../lib/pdf-editor-venv/bin/python" "$HERE/../share/pdf-editor/main.py" "$@"' \
             > AppDir/usr/bin/pdf-editor
           chmod +x AppDir/usr/bin/pdf-editor
+          # appimagetool (continuous) требует .desktop в корне AppDir
+          # и явный AppRun — сам его не генерирует
+          ln -sf usr/bin/pdf-editor AppDir/AppRun
       - name: Собрать AppImage
+        env:
+          ARCH: x86_64
         run: |
           wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage

@@ -30,8 +30,8 @@ from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPushButton, QGraphicsRectItem,
-    QGraphicsScene, QGraphicsTextItem, QGraphicsView, QSplitter, QVBoxLayout,
-    QWidget,
+    QGraphicsScene, QGraphicsTextItem, QGraphicsView, QSplitter, QStyle,
+    QVBoxLayout, QWidget,
 )
 from PyQt6.QtPrintSupport import (
     QAbstractPrintDialog, QPrintDialog, QPrinter,
@@ -40,6 +40,7 @@ from PyQt6.QtPrintSupport import (
 import pymupdf
 
 import ocr
+import theme
 from document import (
     ImageBlock, PdfDocument, _base14_key, _clean_font_name,
 )
@@ -275,25 +276,42 @@ class MainWindow(QMainWindow):
         self.edit_rect = None                          # исходный rect блока
         self._overlay_touched = False                  # в оверлее есть набранный текст
         self._close_after_ocr = False                  # отложенное закрытие окна
+        self._thumbs_sizes: list[int] = []             # ширины сплиттера до сворачивания
 
         self.setWindowTitle("PDF Editor")
         self.resize(1280, 860)
 
-        # Левая панель: миниатюры страниц.
+        # Левая панель: миниатюры страниц + полоска сворачивания влево.
         self.thumbs = QListWidget()
-        self.thumbs.setFixedWidth(THUMB_W + 30)
+        self.thumbs.setMinimumWidth(THUMB_W + 30)
         self.thumbs.setIconSize(QSize(THUMB_W, THUMB_W))
+        self.thumbs.setSpacing(8)
         self.thumbs.currentRowChanged.connect(self.select_page)
+        self.thumbs_bar = QPushButton("«")
+        self.thumbs_bar.setFixedWidth(16)
+        self.thumbs_bar.setToolTip("Свернуть панель миниатюр")
+        self.thumbs_bar.clicked.connect(self.toggle_thumbs)
+        thumbs_wrap = QWidget()
+        thumbs_lay = QHBoxLayout(thumbs_wrap)
+        thumbs_lay.setContentsMargins(0, 0, 0, 0)
+        thumbs_lay.setSpacing(0)
+        thumbs_lay.addWidget(self.thumbs, 1)
+        thumbs_lay.addWidget(self.thumbs_bar)
 
         # Центр: страница с рамками блоков.
         self.scene = QGraphicsScene(self)
         self.view = QGraphicsView(self.scene)
         self.scene.selectionChanged.connect(self.on_block_selected)
+        self.scene.setBackgroundBrush(theme.color("canvas"))
 
         # Верхняя панель: параметры шрифта + Применить/Отмена.
         self.top = QWidget()
+        self.top.setObjectName("topPanel")
         top_row = QHBoxLayout(self.top)
+        top_row.setContentsMargins(12, 6, 12, 6)
+        top_row.setSpacing(8)
         self.info = QLabel("Блок не выбран")
+        self.info.setObjectName("info")
         self.info.setWordWrap(True)
         self.font_combo = QComboBox()
         self.size_spin = QDoubleSpinBox()
@@ -305,11 +323,19 @@ class MainWindow(QMainWindow):
         self.size_auto = QCheckBox("Авто")
         self.size_auto.setChecked(True)
         self.size_auto.setToolTip("Размер по строкам исходного блока")
+        style = self.style()
         self.apply_btn = QPushButton("Применить (Ctrl+Enter)")
+        self.apply_btn.setProperty("class", "primary")
+        self.apply_btn.setIcon(style.standardIcon(
+            QStyle.StandardPixmap.SP_DialogApplyButton))
         self.apply_btn.clicked.connect(self.apply_edit)
         self.cancel_btn = QPushButton("Отмена (Esc)")
+        self.cancel_btn.setIcon(style.standardIcon(
+            QStyle.StandardPixmap.SP_DialogCancelButton))
         self.cancel_btn.clicked.connect(self.cancel_edit)
         undo_btn = QPushButton("Отменить (Ctrl+Z)")
+        undo_btn.setIcon(style.standardIcon(
+            QStyle.StandardPixmap.SP_DialogResetButton))
         undo_btn.clicked.connect(self.undo)
         top_row.addWidget(self.info, 1)
         top_row.addWidget(self.font_combo)
@@ -327,11 +353,11 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.top)
-        split = QSplitter(Qt.Orientation.Horizontal)
-        split.addWidget(self.thumbs)
-        split.addWidget(self.view)
-        split.setStretchFactor(1, 1)
-        lay.addWidget(split, 1)
+        self.split = QSplitter(Qt.Orientation.Horizontal)
+        self.split.addWidget(thumbs_wrap)
+        self.split.addWidget(self.view)
+        self.split.setStretchFactor(1, 1)
+        lay.addWidget(self.split, 1)
         self.setCentralWidget(central)
 
         QShortcut(QKeySequence("Ctrl+Return"), self, self.apply_edit)
@@ -346,9 +372,13 @@ class MainWindow(QMainWindow):
 
         menu = self.menuBar().addMenu("&Файл")
         act_open = QAction("&Открыть…", self)
+        act_open.setIcon(self.style().standardIcon(
+            QStyle.StandardPixmap.SP_DirOpenIcon))
         act_open.setShortcut(QKeySequence.StandardKey.Open)
         act_open.triggered.connect(self.open_file_dialog)
         act_save = QAction("Сохранить &как…", self)
+        act_save.setIcon(self.style().standardIcon(
+            QStyle.StandardPixmap.SP_DialogSaveButton))
         act_save.setShortcut(QKeySequence("Ctrl+S"))
         act_save.triggered.connect(self.prompt_save)
         act_print = QAction("&Печать…", self)
@@ -357,6 +387,12 @@ class MainWindow(QMainWindow):
         menu.addAction(act_open)
         menu.addAction(act_save)
         menu.addAction(act_print)
+
+        menu_view = self.menuBar().addMenu("&Вид")
+        self.act_dark = QAction("&Тёмная тема", self, checkable=True)
+        self.act_dark.setChecked(theme.is_dark())
+        self.act_dark.toggled.connect(self.set_dark_theme)
+        menu_view.addAction(self.act_dark)
 
         menu_ocr = self.menuBar().addMenu("&OCR")
         self.act_ocr_page = QAction("OCR &страницы…", self)
@@ -374,6 +410,32 @@ class MainWindow(QMainWindow):
 
         if pdf_path:
             self.open_pdf(pdf_path)
+
+    # -- вид и панель миниатюр --------------------------------------------
+    @_safe_slot
+    def toggle_thumbs(self, checked: bool = False) -> None:
+        """Сворачивание панели миниатюр влево: список прячется, остаётся
+        полоска с шевроном; развернуть — прежняя ширина сплиттера."""
+        if self.thumbs.isHidden():
+            self.thumbs.show()
+            self.thumbs_bar.setText("«")
+            self.thumbs_bar.setToolTip("Свернуть панель миниатюр")
+            if self._thumbs_sizes:
+                self.split.setSizes(self._thumbs_sizes)
+        else:
+            self._thumbs_sizes = self.split.sizes()
+            self.thumbs.hide()
+            self.thumbs_bar.setText("»")
+            self.thumbs_bar.setToolTip("Развернуть панель миниатюр")
+            total = self.split.width()
+            self.split.setSizes([self.thumbs_bar.width(),
+                                 max(1, total - self.thumbs_bar.width())])
+
+    @_safe_slot
+    def set_dark_theme(self, dark: bool) -> None:
+        theme.apply_theme(QApplication.instance(), dark)
+        theme.save_dark(dark)
+        self.scene.setBackgroundBrush(theme.color("canvas"))
 
     # -- файлы ------------------------------------------------------------
     def open_pdf(self, path: str) -> bool:
@@ -787,11 +849,15 @@ class MainWindow(QMainWindow):
             r = BlockItem(QRectF(b.rect.x0 * VIEW_ZOOM, b.rect.y0 * VIEW_ZOOM,
                                  b.rect.width * VIEW_ZOOM, b.rect.height * VIEW_ZOOM), self)
             if isinstance(b, ImageBlock):
-                r.setPen(QPen(QColor(30, 150, 60, 160), 1))
-                r.setBrush(QColor(30, 150, 60, 30))
+                c = theme.color("block_image")
             else:
-                r.setPen(QPen(QColor(30, 90, 220, 160), 1))
-                r.setBrush(QColor(30, 90, 220, 30))
+                c = theme.color("block_text")
+            pen_c = QColor(c)
+            pen_c.setAlpha(160)
+            brush_c = QColor(c)
+            brush_c.setAlpha(30)
+            r.setPen(QPen(pen_c, 1))
+            r.setBrush(brush_c)
             r.setFlag(QGraphicsRectItem.GraphicsItemFlag.ItemIsSelectable)
             r.setFlag(QGraphicsRectItem.GraphicsItemFlag.ItemIsMovable)
             r.setFlag(QGraphicsRectItem.GraphicsItemFlag.ItemSendsGeometryChanges)
@@ -891,7 +957,7 @@ class MainWindow(QMainWindow):
         rect = item.sceneBoundingRect()
         self.edit_rect = rect
         self.overlay_bg = self.scene.addRect(
-            rect, pen=QPen(Qt.PenStyle.NoPen), brush=QColor(255, 255, 255))
+            rect, pen=QPen(Qt.PenStyle.NoPen), brush=theme.color("overlay_bg"))
         t = QGraphicsTextItem()
         # Гарнитура оверлея: встроенный TTF/OTF шрифта блока грузится через
         # QFontDatabase — точная гарнитура и пропорции. Кегль в px сцены:
@@ -902,7 +968,7 @@ class MainWindow(QMainWindow):
         f = QFont(fam) if fam else QFont(_clean_font_name(b.font))
         f.setPixelSize(max(1, round(b.size * VIEW_ZOOM)))
         t.setFont(f)
-        t.setDefaultTextColor(QColor(0, 0, 0))
+        t.setDefaultTextColor(theme.color("overlay_text"))
         t.setPlainText(b.text)
         # Без ограничения ширины: текст не переносится сам, только по Enter.
         t.setTextWidth(-1)

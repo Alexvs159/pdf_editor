@@ -12,6 +12,7 @@ import pymupdf
 app = QApplication(sys.argv)
 
 import ocr
+import theme
 import window as _window
 from window import BlockItem, MainWindow, parse_page_ranges
 
@@ -893,6 +894,41 @@ WI.undo()
 check("IMG. undo после повторов вернуло изображение",
       any(isinstance(b, ImageBlock) for b in WI.blocks))
 WI.close()
+
+# --- THEME. тёмная тема: экшен, переключение, QSettings --------------------
+_dark = next(a for m in WIN.menuBar().actions() if (menu := m.menu())
+             for a in menu.actions() if a.text() == "&Тёмная тема")
+check("THEME. экшен тёмной темы существует", _dark is not None)
+was_dark = _dark.isChecked()
+_dark.setChecked(True)
+check("THEME. тёмная тема применена", theme.is_dark() and bool(app.styleSheet()))
+check("THEME. канва перекрашена",
+      WIN.scene.backgroundBrush().color().name()
+      == theme.color("canvas").name())
+_dark.setChecked(False)
+check("THEME. светлая тема вернулась", not theme.is_dark())
+check("THEME. настройка сохранена как False", theme.saved_dark() is False)
+_dark.setChecked(True)
+_dark.setChecked(False)
+check("THEME. повторный toggle не падает и завершается светлой",
+      not theme.is_dark())
+_dark.setChecked(was_dark)
+
+# --- PANEL. сворачивание панели миниатюр влево -----------------------------
+_sizes_before = WIN.split.sizes()
+WIN.thumbs_bar.click()
+check("PANEL. панель свернулась", WIN.thumbs.isHidden()
+      and WIN.thumbs_bar.text() == "»")
+WIN.thumbs_bar.click()
+check("PANEL. панель развернулась", not WIN.thumbs.isHidden()
+      and WIN.thumbs_bar.text() == "«")
+check("PANEL. ширина сплиттера восстановлена",
+      abs(WIN.split.sizes()[0] - _sizes_before[0]) < 3)
+check("PANEL. список жив: текущая страница на месте",
+      WIN.thumbs.currentRow() == WIN.page_idx)
+check("PANEL. скроллбар AsNeeded",
+      WIN.thumbs.verticalScrollBarPolicy()
+      == WIN.thumbs.verticalScrollBarPolicy().ScrollBarAsNeeded)
 
 # финальное закрытие: ответы уже заглушки (сброс правок без сохранения)
 WIN.close()

@@ -363,8 +363,9 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Return"), self, self.apply_edit)
         QShortcut(QKeySequence("Ctrl+Z"), self, self.undo)
         QShortcut(QKeySequence("Escape"), self, self.cancel_edit)
-        QShortcut(QKeySequence("Ctrl+S"), self, self.prompt_save)
-        QShortcut(QKeySequence("Ctrl+P"), self, self.print_pages)
+        # Ctrl+S — тихое сохранение в текущий файл (без диалога). Хоткея
+        # «Сохранить как» нет, иначе — Ambiguous shortcut overload.
+        self.save_sc = QShortcut(QKeySequence("Ctrl+S"), self, self.save_quick)
         # Ctrl+C копирует текст выделенного блока; на время работы in-place
         # редактора выключается — иначе «съедает» копирование выделения
         # внутри оверлея.
@@ -382,7 +383,7 @@ class MainWindow(QMainWindow):
         act_save = QAction("Сохранить &как…", self)
         act_save.setIcon(self.style().standardIcon(
             QStyle.StandardPixmap.SP_DialogSaveButton))
-        act_save.setShortcut(QKeySequence("Ctrl+S"))
+        # Хоткея нет: Ctrl+S занят тихим сохранением (save_quick).
         act_save.triggered.connect(self.prompt_save)
         act_print = QAction("&Печать…", self)
         act_print.setShortcut(QKeySequence("Ctrl+P"))
@@ -609,6 +610,25 @@ class MainWindow(QMainWindow):
                 return False  # сохранение не удалось — документ не меняем
         elif what != "discard":
             return False
+        return True
+
+    def save_quick(self) -> bool:
+        """Ctrl+S: сохранить в текущий файл без подтверждения. Активный
+        оверлей применяем явно, чтобы набранный текст попал в файл."""
+        if not self.doc:
+            return False
+        ans = self._overlay_prompt("сохранением")
+        if ans is None:
+            return False
+        if ans and not self.apply_edit():
+            return False
+        try:
+            self.doc.save_as(self.doc.path)
+        except Exception as e:
+            QMessageBox.critical(self, "PDF Editor",
+                                 f"Не удалось сохранить:\n{e}")
+            return False
+        self._dirty = False
         return True
 
     def prompt_save(self) -> bool:

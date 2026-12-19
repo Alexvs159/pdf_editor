@@ -918,6 +918,38 @@ check("IMG. Del снова включён после закрытия оверл
 
 WI.close()
 
+# --- SAVE. Ctrl+S: тихое сохранение в текущий файл, «Сохранить как» без хоткея
+from PyQt6.QtGui import QKeySequence
+from PyQt6.QtTest import QTest
+
+_gsf = QFileDialog.getSaveFileName
+_gsf_calls: list = []
+QFileDialog.getSaveFileName = staticmethod(
+    lambda *a, **k: ((_gsf_calls.append(1)), ("", ""))[1])
+WIN._submit(WIN.blocks[0], "Save quick mark", None)
+check("SAVE. правка сделала документ dirty", WIN._dirty is True)
+_sc_fired: list = []
+WIN.save_sc.activated.connect(lambda: _sc_fired.append(1))
+WIN.show()  # R14 закрыл окно: без показа хоткеи не доставляются
+app.setActiveWindow(WIN)
+QTest.keySequence(WIN, QKeySequence("Ctrl+S"))
+app.processEvents()  # активация QShortcut обрабатывается циклом событий
+check("SAVE. Ctrl+S дошёл до хоткея", bool(_sc_fired))
+check("SAVE. Ctrl+S не открывает диалог", not _gsf_calls)
+check("SAVE. после Ctrl+S не dirty", WIN._dirty is False)
+check("SAVE. правка записана в тот же файл",
+      "Save quick mark" in WIN.doc.doc[0].get_text())
+check("SAVE. файл на диске обновлён",
+      "Save quick mark" in pymupdf.open(WIN.doc.path)[0].get_text())
+_err_save_before = len(ERRORS)
+QTest.keySequence(WIN, QKeySequence("Ctrl+S"))
+app.processEvents()
+check("SAVE. повторный Ctrl+S без ошибок", len(ERRORS) == _err_save_before)
+QFileDialog.getSaveFileName = _gsf
+_act_save = next(a for m in WIN.menuBar().actions() if (menu := m.menu())
+                 for a in menu.actions() if a.text() == "Сохранить &как…")
+check("SAVE. «Сохранить как» без хоткея", _act_save.shortcut().isEmpty())
+
 # --- SLOT. слоты под @_safe_slot не падают от bool сигнала -----------------
 _getopen = QFileDialog.getOpenFileName
 QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (SAMPLE, ""))

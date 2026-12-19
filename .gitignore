@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 *.pdf
+AppDir/
+*.AppImage
 .codebase-memory/
 opencode.json
 .commandcode/

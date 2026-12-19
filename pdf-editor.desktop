@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=PDF Editor
+GenericName=PDF Editor
+Comment=Простой редактор PDF с in-place правкой текста и OCR
+Exec=pdf-editor %f
+Icon=pdf-editor
+Terminal=false
+Categories=Office;
+MimeType=application/pdf;
+Keywords=pdf;edit;ocr;редактор;
+StartupNotify=true
+StartupWMClass=pdf-editor

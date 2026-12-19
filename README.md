@@ -34,12 +34,12 @@ python3 -m venv .venv
 .venv/bin/python main.py            # или путь к PDF файлу в аргументе
 ```
 
-Тесты:
+Тесты (в каталоге `tests/`):
 
 ```bash
-.venv/bin/python test_document.py                # модель, без GUI
-QT_QPA_PLATFORM=offscreen .venv/bin/python test_gui_edit.py   # GUI-смоки
-.venv/bin/python -m unittest -v test_main.py     # точка входа (GLib не нужен)
+.venv/bin/python tests/test_document.py          # модель, без GUI
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_gui_edit.py   # GUI-смоки
+.venv/bin/python -m unittest -v tests.test_main tests.test_ocr   # точка входа и OCR-транспорт
 ```
 
 ### Требования к окружению
@@ -182,6 +182,23 @@ OpenAI-совместимый API (текст документа покидае�
 - `ocr.py` — OCR-пайплайн модели: детекция абзацев по растру, LLM-клиент, оркестратор страницы.
 - `window.py` — главное окно PyQt6, in-place редактор, верхняя панель шрифта, OCR-меню.
 - `main.py` — точка входа.
-- `test_document.py` — self-check модели (без GUI).
-- `test_gui_edit.py` — GUI-смоки in-place правки (offscreen, пример PDF создаёт
+- `tests/test_document.py` — self-check модели (без GUI).
+- `tests/test_gui_edit.py` — GUI-смоки in-place правки (offscreen, пример PDF создаёт
   сам), включая печать постранично в PDF-принтер и OCR с fake-провайдером.
+- `tests/test_main.py`, `tests/test_ocr.py` — unittest: точка входа, OCR-транспорт.
+
+## Релизы
+
+Релиз — по тегу `v*` (например `v1.0.0`): GitHub Actions
+(`.github/workflows/release.yml`) гоняет тесты и собирает AppImage
+(appimagetool; venv с зависимостями кладётся в `AppDir/usr/lib`), затем
+публикует его в Releases. Собрать так же локально можно теми же шагами
+из workflow (`AppDir/` и `*.AppImage` в gitignore):
+
+```bash
+git tag v1.0.0 && git push --tags
+```
+
+Ограничение: venv привязан к glibc сборочного раннера (`ubuntu-latest`) —
+AppImage предназначен для современных дистрибутивов; для старых
+собирать на более старом образе.

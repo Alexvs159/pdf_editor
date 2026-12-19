@@ -932,9 +932,11 @@ _sizes_before = WIN.split.sizes()
 WIN.thumbs_bar.click()
 check("PANEL. панель свернулась", WIN.thumbs.isHidden()
       and WIN.thumbs_bar.text() == "»")
+check("PANEL. ручка сплиттера спрятана", not WIN.split.handle(1).isVisibleTo(WIN.split))
 WIN.thumbs_bar.click()
 check("PANEL. панель развернулась", not WIN.thumbs.isHidden()
       and WIN.thumbs_bar.text() == "«")
+check("PANEL. ручка сплиттера вернулась", WIN.split.handle(1).isVisibleTo(WIN.split))
 check("PANEL. ширина сплиттера восстановлена",
       abs(WIN.split.sizes()[0] - _sizes_before[0]) < 3)
 check("PANEL. список жив: текущая страница на месте",

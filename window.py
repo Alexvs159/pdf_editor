@@ -420,6 +420,7 @@ class MainWindow(QMainWindow):
             self.thumbs.show()
             self.thumbs_bar.setText("«")
             self.thumbs_bar.setToolTip("Свернуть панель миниатюр")
+            self.split.handle(1).setVisible(True)
             if self._thumbs_sizes:
                 self.split.setSizes(self._thumbs_sizes)
         else:
@@ -430,6 +431,8 @@ class MainWindow(QMainWindow):
             total = self.split.width()
             self.split.setSizes([self.thumbs_bar.width(),
                                  max(1, total - self.thumbs_bar.width())])
+            # Ручку сплиттера прячем: тянуть полоску-кнопку нельзя.
+            self.split.handle(1).setVisible(False)
 
     @_safe_slot
     def set_dark_theme(self, dark: bool) -> None:

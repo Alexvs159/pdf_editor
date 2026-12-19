@@ -291,8 +291,8 @@ class MainWindow(QMainWindow):
         self.thumbs_bar.setFixedWidth(16)
         self.thumbs_bar.setToolTip("Свернуть панель миниатюр")
         self.thumbs_bar.clicked.connect(self.toggle_thumbs)
-        thumbs_wrap = QWidget()
-        thumbs_lay = QHBoxLayout(thumbs_wrap)
+        self.thumbs_wrap = QWidget()
+        thumbs_lay = QHBoxLayout(self.thumbs_wrap)
         thumbs_lay.setContentsMargins(0, 0, 0, 0)
         thumbs_lay.setSpacing(0)
         thumbs_lay.addWidget(self.thumbs, 1)
@@ -354,7 +354,7 @@ class MainWindow(QMainWindow):
         lay.setSpacing(0)
         lay.addWidget(self.top)
         self.split = QSplitter(Qt.Orientation.Horizontal)
-        self.split.addWidget(thumbs_wrap)
+        self.split.addWidget(self.thumbs_wrap)
         self.split.addWidget(self.view)
         self.split.setStretchFactor(1, 1)
         lay.addWidget(self.split, 1)
@@ -420,6 +420,9 @@ class MainWindow(QMainWindow):
             self.thumbs.show()
             self.thumbs_bar.setText("«")
             self.thumbs_bar.setToolTip("Свернуть панель миниатюр")
+            # Снимаем фиксацию ширины обёртки: сплиттер снова ресайзит её.
+            self.thumbs_wrap.setMinimumWidth(0)
+            self.thumbs_wrap.setMaximumWidth(16777215)
             self.split.handle(1).setVisible(True)
             if self._thumbs_sizes:
                 self.split.setSizes(self._thumbs_sizes)
@@ -428,10 +431,10 @@ class MainWindow(QMainWindow):
             self.thumbs.hide()
             self.thumbs_bar.setText("»")
             self.thumbs_bar.setToolTip("Развернуть панель миниатюр")
-            total = self.split.width()
-            self.split.setSizes([self.thumbs_bar.width(),
-                                 max(1, total - self.thumbs_bar.width())])
-            # Ручку сплиттера прячем: тянуть полоску-кнопку нельзя.
+            # Фиксируем обёртку по ширине полоски: ни сплиттер, ни ручка
+            # не могут её ресайзить (ручку дополнительно прячем).
+            self.thumbs_wrap.setFixedWidth(self.thumbs_bar.width())
+            self.split.setSizes([self.thumbs_bar.width(), 16777215])
             self.split.handle(1).setVisible(False)
 
     @_safe_slot

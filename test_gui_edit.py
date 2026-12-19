@@ -933,6 +933,8 @@ WIN.thumbs_bar.click()
 check("PANEL. панель свернулась", WIN.thumbs.isHidden()
       and WIN.thumbs_bar.text() == "»")
 check("PANEL. ручка сплиттера спрятана", not WIN.split.handle(1).isVisibleTo(WIN.split))
+check("PANEL. обёртка зафиксирована по ширине",
+      WIN.thumbs_wrap.minimumWidth() == WIN.thumbs_wrap.maximumWidth())
 WIN.thumbs_bar.click()
 check("PANEL. панель развернулась", not WIN.thumbs.isHidden()
       and WIN.thumbs_bar.text() == "«")

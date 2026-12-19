@@ -18,6 +18,14 @@ import theme
 import window as _window
 from window import BlockItem, MainWindow, parse_page_ranges
 
+def _system_font(filename: str) -> str | None:
+    for root in ("/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu",
+                 "C:\\Windows\\Fonts", "/System/Library/Fonts/Supplemental"):
+        path = os.path.join(root, filename)
+        if os.path.isfile(path):
+            return path
+    return None
+
 # Пример PDF создаём сами: в репозитории нет тестовых файлов (*.pdf в gitignore).
 TMP = tempfile.mkdtemp()
 SAMPLE = os.path.join(TMP, "sample.pdf")
@@ -464,22 +472,29 @@ check("16. «Копировать текст» кладёт текст ячей�
 WT.close()
 
 # --- 18. дабл клик: оверлей реальной гарнитурой и кеглем 1:1
-_ef = pymupdf.open()
-_ep = _ef.new_page()
-_ep.insert_font(fontname="dj", fontfile="/usr/share/fonts/TTF/DejaVuSans.ttf")
-_ep.insert_text((72, 100), "Exact face preview", fontname="dj", fontsize=12)
-_ef.save(FONTPDF := os.path.join(TMP, "font.pdf"))
-_ef.close()
-WF = _window.MainWindow(pdf_path=FONTPDF)
-WF.resize(1280, 860)
-_fitem = next(it for it in WF.scene.items()
-              if isinstance(it, BlockItem) and it.data(0) == 0)
-WF.start_edit(_fitem)
-check("18. оверлей встроенным TTF (точная гарнитура)",
-      WF.overlay is not None and WF.overlay.font().family() == "DejaVu Sans")
-check("18. кегль точно как в блоке (px сцены × VIEW_ZOOM)",
-      WF.overlay.font().pixelSize() == round(WF.blocks[0].size * 2.0))
-WF.cancel_edit()
+_f_file = _system_font("DejaVuSans.ttf")
+if _f_file is None:
+    print("18. встроенный TTF: системный DejaVuSans.ttf не найден — смок пропущен")
+else:
+    from PyQt6.QtGui import QFontDatabase
+    _fid = QFontDatabase.addApplicationFontFromData(open(_f_file, "rb").read())
+    _fam = QFontDatabase.applicationFontFamilies(_fid)[0]
+    _ef = pymupdf.open()
+    _ep = _ef.new_page()
+    _ep.insert_font(fontname="dj", fontfile=_f_file)
+    _ep.insert_text((72, 100), "Exact face preview", fontname="dj", fontsize=12)
+    _ef.save(FONTPDF := os.path.join(TMP, "font.pdf"))
+    _ef.close()
+    WF = _window.MainWindow(pdf_path=FONTPDF)
+    WF.resize(1280, 860)
+    _fitem = next(it for it in WF.scene.items()
+                  if isinstance(it, BlockItem) and it.data(0) == 0)
+    WF.start_edit(_fitem)
+    check("18. оверлей встроенным TTF (точная гарнитура)",
+          WF.overlay is not None and WF.overlay.font().family() == _fam)
+    check("18. кегль точно как в блоке (px сцены × VIEW_ZOOM)",
+          WF.overlay.font().pixelSize() == round(WF.blocks[0].size * 2.0))
+    WF.cancel_edit()
 # Base-14: буфера нет — остаётся подмена по имени, кегль всё равно точен
 _hitem = next(it for it in WIN.scene.items() if isinstance(it, BlockItem)
               and it.data(0) == 0)
@@ -778,7 +793,8 @@ class _BlockingOcr:
         # ждём отмены, но не вечно (страховка теста)
         for _ in range(4000):
             if self.flag is not None and self.flag.is_set():
-                return "CANCELLED OCR MARK", {}
+                time.sleep(0.5)  # после отмены живём ещё немного — иначе
+                return "CANCELLED OCR MARK", {}  # воркер успеет умереть до check
             time.sleep(0.005)
         return "CANCELLED OCR MARK", {}
 

@@ -893,6 +893,29 @@ WI.undo()
 WI.undo()
 check("IMG. undo после повторов вернуло изображение",
       any(isinstance(b, ImageBlock) for b in WI.blocks))
+# --- IMG. Del-хоткей: удаление выделенного изображения клавишей ------------
+_img_sel = next(it for it in WI.scene.items() if isinstance(it, BlockItem)
+                and isinstance(WI.blocks[it.data(0)], ImageBlock))
+_img_sel.setSelected(True)
+WI.on_block_selected()
+WI._delete_selected_image()  # то же, что по нажатию Del
+check("IMG. Del удаляет выделенное изображение",
+      not any(isinstance(b, ImageBlock) for b in WI.blocks))
+WI.undo()
+check("IMG. undo вернул изображение после Del",
+      any(isinstance(b, ImageBlock) for b in WI.blocks))
+_txt_it = next(it for it in WI.scene.items() if isinstance(it, BlockItem)
+               and not isinstance(WI.blocks[it.data(0)], ImageBlock))
+_txt_it.setSelected(True)
+WI.on_block_selected()
+_nblocks = len(WI.blocks)
+WI._delete_selected_image()
+check("IMG. Del не трогает текстовый блок", len(WI.blocks) == _nblocks)
+WI.start_edit(_txt_it)
+check("IMG. Del выключен при открытом оверлее", not WI.del_sc.isEnabled())
+WI.cancel_edit()
+check("IMG. Del снова включён после закрытия оверлея", WI.del_sc.isEnabled())
+
 WI.close()
 
 # --- SLOT. слоты под @_safe_slot не падают от bool сигнала -----------------

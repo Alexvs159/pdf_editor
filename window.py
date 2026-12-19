@@ -369,6 +369,9 @@ class MainWindow(QMainWindow):
         # редактора выключается — иначе «съедает» копирование выделения
         # внутри оверлея.
         self.copy_sc = QShortcut(QKeySequence("Ctrl+C"), self, self._copy_selected)
+        # Del удаляет выделенное изображение; на время работы in-place
+        # редактора выключается — иначе «съедает» удаление текста в оверлее.
+        self.del_sc = QShortcut(QKeySequence("Del"), self, self._delete_selected_image)
 
         menu = self.menuBar().addMenu("&Файл")
         act_open = QAction("&Открыть…", self)
@@ -914,6 +917,19 @@ class MainWindow(QMainWindow):
         if items:
             self.copy_block_text(items[0].data(0))
 
+    @_safe_slot
+    def _delete_selected_image(self) -> None:
+        """Del на выделенном изображении — то же, что «Удалить» из меню ПКМ.
+        Текстовые блоки Del не трогает (их удаление — намеренная правка из
+        контекстного меню), при открытом оверлее хоткей выключен."""
+        items = [it for it in self.scene.selectedItems() if isinstance(it, BlockItem)]
+        if not items:
+            return
+        idx = items[0].data(0)
+        if isinstance(idx, int) and 0 <= idx < len(self.blocks) \
+                and isinstance(self.blocks[idx], ImageBlock):
+            self.delete_image_block(idx)
+
     def cut_block_text(self, idx: int) -> None:
         """Копировать текст блока и удалить его (undo — Ctrl+Z)."""
         self.copy_block_text(idx)
@@ -991,6 +1007,7 @@ class MainWindow(QMainWindow):
         self._fit_overlay_bg()
         t.setFocus()
         self.copy_sc.setEnabled(False)  # оверлей открыт — Ctrl+C работает в нём
+        self.del_sc.setEnabled(False)   # и Del — удаляет текст в оверлее
 
     def _on_overlay_changed(self) -> None:
         """Набор текста в оверлее: маркер «есть неприменённый ввод»."""
@@ -1024,6 +1041,7 @@ class MainWindow(QMainWindow):
         if t is not None:
             self.scene.removeItem(t)
         self.copy_sc.setEnabled(True)  # Ctrl+C снова копирует блок
+        self.del_sc.setEnabled(True)
 
     def scene_rect(self, item: BlockItem) -> pymupdf.Rect:
         """Rect рамки в координатах PDF (сцена масштабирована VIEW_ZOOM)."""
@@ -1082,6 +1100,7 @@ class MainWindow(QMainWindow):
         self.edit_rect = None
         self._overlay_touched = False
         self.copy_sc.setEnabled(True)  # оверлей закрыт — Ctrl+C снова у блока
+        self.del_sc.setEnabled(True)
         self.select_page(self.page_idx)
         self._edited_pages.add(self.page_idx)
         self._refresh_thumb(self.page_idx)

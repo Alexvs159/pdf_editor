@@ -5,3 +5,5 @@ __pycache__/
 .codebase-memory/
 opencode.json
 .commandcode/
+
+AGENTS.md

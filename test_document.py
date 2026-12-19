@@ -7,7 +7,7 @@ import numpy as np
 import pymupdf
 
 import ocr
-from document import OcrBlock, PdfDocument, _base14_key
+from document import ImageBlock, OcrBlock, PdfDocument, _base14_key
 
 
 def _system_font(filename: str) -> str | None:
@@ -1013,24 +1013,85 @@ def test_edit_failure_rolls_back() -> None:
         print("test_edit_failure_rolls_back: ok")
 
 
-def test_redaction_overlap_rejected() -> None:
+def _overlapping_foreign_doc(path: str) -> PdfDocument:
+    """Открытый PdfDocument: блок и чужой текст "FOREIGN", пересекающий
+    блок (в памяти, без сохранения — как в редакторе)."""
+    make_pdf(path)
+    doc = PdfDocument(path)
+    block = doc.blocks(0)[0]
+    origin = block.line_runs[0][0]["origin"]
+    doc.doc[0].insert_text((origin[0] + 1, origin[1]), "FOREIGN",
+                           fontname="helv", fontsize=12)
+    return doc
+
+
+def test_overlap_text_preserved() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.pdf")
+        doc = _overlapping_foreign_doc(path)
+        block = doc.blocks(0)[0]
+        page = doc.doc[0]
+        before = [s for b in page.get_text("dict")["blocks"] if b["type"] == 0
+                  for line in b["lines"] for s in line["spans"]
+                  if "FOREIGN" in s["text"]]
+        assert len(before) == 1, f"чужой спан не найден: {before}"
+        doc.set_text(0, block, "replacement")
+        after = [s for b in page.get_text("dict")["blocks"] if b["type"] == 0
+                 for line in b["lines"] for s in line["spans"]
+                 if "FOREIGN" in s["text"]]
+        assert len(after) == 1, f"чужой текст потерялся/задублировался: {after}"
+        b4, s = before[0], after[0]
+        assert abs(s["origin"][0] - b4["origin"][0]) < 0.5, f"x: {s['origin']}"
+        assert abs(s["origin"][1] - b4["origin"][1]) < 0.5, f"y: {s['origin']}"
+        assert abs(s["size"] - b4["size"]) < 0.01, f"size: {s['size']}"
+        assert s["font"] == b4["font"], f"font: {s['font']}"
+        assert s["color"] == b4["color"], f"color: {s['color']}"
+        # Новый текст на месте и ровно один раз (собственные спаны блока
+        # не дублируются чужими).
+        text = page.get_text()
+        assert "replacement" in text
+        assert text.count("replacement") == 1, f"дубль нового текста: {text!r}"
+        doc.save_as(os.path.join(d, "out.pdf"))
+        assert "FOREIGN" in pymupdf.open(os.path.join(d, "out.pdf"))[0].get_text()
+        # Повторная правка того же блока тем же текстом (MuPDF после
+        # первой правки склеил FOREIGN с блоком — теперь это его строка):
+        # чужой/собственный текст не теряется и не дублируется.
+        merged = doc.blocks(0)[0]
+        assert "FOREIGN" in merged.text, merged.text
+        doc.set_text(0, merged, merged.text)
+        assert page.get_text().count("FOREIGN") == 1
+        assert page.get_text().count("replacement") == 1
+        print("test_overlap_text_preserved: ok")
+
+
+def test_overlap_invisible_preserved() -> None:
+    """Невидимый (OCR) спан, попавший в redact-область, восстанавливается
+    невидимым, на своей позиции."""
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "t.pdf")
         make_pdf(path)
         doc = PdfDocument(path)
         block = doc.blocks(0)[0]
         origin = block.line_runs[0][0]["origin"]
-        doc.doc[0].insert_text((origin[0] + 1, origin[1]), "FOREIGN",
-                               fontname="helv", fontsize=12)
-        before = doc.doc[0].get_text()
-        try:
-            doc.set_text(0, block, "replacement")
-        except ValueError as e:
-            assert "пересекается" in str(e)
-        else:
-            raise AssertionError("redaction-коллизия не отклонена")
-        assert doc.doc[0].get_text() == before
-        print("test_redaction_overlap_rejected: ok")
+        page = doc.doc[0]
+        page.insert_text((origin[0] + 1, origin[1]), "OCRSPAN",
+                         fontname="helv", fontsize=12, render_mode=3)
+        before = [s for b in page.get_text("dict")["blocks"] if b["type"] == 0
+                  for line in b["lines"] for s in line["spans"]
+                  if s["text"] == "OCRSPAN"]
+        assert len(before) == 1
+        doc.set_text(0, block, "edited")
+        after = [s for b in page.get_text("dict")["blocks"] if b["type"] == 0
+                 for line in b["lines"] for s in line["spans"]
+                 if s["text"] == "OCRSPAN"]
+        assert len(after) == 1, f"невидимый спан потерян/задублирован: {after}"
+        b4, s = before[0], after[0]
+        assert abs(s["origin"][0] - b4["origin"][0]) < 0.5
+        assert abs(s["origin"][1] - b4["origin"][1]) < 0.5
+        # Невидимость сохранилась (тот же char_flags, что у OCR-спана).
+        assert s["char_flags"] == b4["char_flags"], \
+            f"char_flags: {b4['char_flags']} -> {s['char_flags']}"
+        print("test_overlap_invisible_preserved: ok")
 
 
 def test_html_override_and_bold_italic() -> None:
@@ -1148,6 +1209,50 @@ def test_explicit_blank_line_layout() -> None:
         print("test_explicit_blank_line_layout: ok")
 
 
+def test_image_move_in_form_xobject() -> None:
+    """Изображение, вложенное в Form XObject, не дублируется при
+    перемещении: исходное размещение тоже вырезается."""
+    with tempfile.TemporaryDirectory() as d:
+        src_path = os.path.join(d, "src.pdf")
+        src_doc = pymupdf.open()
+        src_page = src_doc.new_page()
+        src_page.insert_image(
+            pymupdf.Rect(40, 40, 80, 80),
+            pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10)))
+        src_doc.save(src_path)
+        src_doc.close()
+
+        outer_path = os.path.join(d, "outer.pdf")
+        src_doc = pymupdf.open(src_path)
+        outer_doc = pymupdf.open()
+        outer_doc.new_page().show_pdf_page(
+            pymupdf.Rect(50, 50, 150, 150), src_doc, 0)
+        outer_doc.save(outer_path)
+        outer_doc.close()
+        src_doc.close()
+
+        path = os.path.join(d, "nested.pdf")
+        outer_doc = pymupdf.open(outer_path)
+        nested_doc = pymupdf.open()
+        nested_doc.new_page().show_pdf_page(
+            pymupdf.Rect(100, 100, 200, 200), outer_doc, 0)
+        nested_doc.save(path)
+        nested_doc.close()
+        outer_doc.close()
+
+        ed = PdfDocument(path)
+        blocks = ed.image_blocks(0)
+        assert len(blocks) == 1, blocks
+        old_rect = blocks[0].rect
+        new_rect = pymupdf.Rect(220, 260, 280, 300)
+        ed.move_image(0, blocks[0], new_rect)
+        infos = ed.doc[0].get_image_info(xrefs=True)
+        assert len(infos) == 1, infos
+        assert abs(infos[0]["bbox"][0] - new_rect.x0) < 1
+        assert abs(infos[0]["bbox"][3] - new_rect.y1) < 1
+        print("test_image_move_in_form_xobject: ok")
+
+
 if __name__ == "__main__":
     test_blocks()
     test_edit_roundtrip()
@@ -1185,11 +1290,13 @@ if __name__ == "__main__":
     test_ocr_style_mapping()
     test_ocr_style_heuristics()
     test_edit_failure_rolls_back()
-    test_redaction_overlap_rejected()
+    test_overlap_text_preserved()
+    test_overlap_invisible_preserved()
     test_html_override_and_bold_italic()
     test_subset_font_fallback()
     test_ocr_line_origins_and_apply_rollback()
     test_atomic_full_save_preserves_original()
     test_explicit_blank_line_layout()
+    test_image_move_in_form_xobject()
     print("ALL OK")
     sys.exit(0)

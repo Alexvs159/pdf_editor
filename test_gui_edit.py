@@ -806,6 +806,94 @@ check("R14. отмена показана как прерывание OCR",
       any("OCR прерван" in e for e in ERRORS))
 _window.load_ocr_config = _orig_load
 
+# --- IMG. изображения: выбор, перемещение мышью, удаление из меню, undo
+from document import ImageBlock
+
+_imgd = pymupdf.open()
+_ip = _imgd.new_page(width=300, height=200)
+_ip.insert_text((20, 40), "Text near image", fontname="helv", fontsize=12)
+_gray = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 30, 20))
+_gray.clear_with(90)
+_ip.insert_image(pymupdf.Rect(40, 60, 100, 100), pixmap=_gray)
+_imgpath = os.path.join(TMP, "img.pdf")
+_imgd.save(_imgpath)
+_imgd.close()
+
+WI = _window.MainWindow(pdf_path=_imgpath)
+WI.resize(1280, 860)
+img_b0 = WI.doc.image_blocks(0)
+check("IMG. модель видит изображение",
+      len(img_b0) == 1 and abs(img_b0[0].rect.x0 - 40) < 0.5
+      and abs(img_b0[0].rect.y0 - 60) < 0.5
+      and img_b0[0].width == 30 and img_b0[0].height == 20)
+check("IMG. изображение видно как блок на странице",
+      any(isinstance(WI.blocks[i.data(0)], ImageBlock)
+          for i in WI.scene.items() if isinstance(i, BlockItem)))
+iimg = next(i for i, b in enumerate(WI.blocks) if isinstance(b, ImageBlock))
+itemI = next(it for it in WI.scene.items()
+             if isinstance(it, BlockItem) and it.data(0) == iimg)
+itemI.setSelected(True)
+WI.on_block_selected()
+check("IMG. выбор изображения: параметры шрифта отключены",
+      not WI.font_combo.isEnabled() and not WI.apply_btn.isEnabled())
+WI.start_edit(itemI)
+check("IMG. двойной клик по изображению не открывает оверлей",
+      WI.overlay is None)
+
+# Контекстное меню изображения: только «Удалить»
+_qmenu_exec2, texts_img = QMenu.exec, []
+QMenu.exec = lambda self, *a, **k: (
+    texts_img.extend(a.text() for a in self.actions()), None)[1]
+itemI.contextMenuEvent(SimpleNamespace(screenPos=lambda: QPoint(1, 1)))
+QMenu.exec = _qmenu_exec2
+check("IMG. меню изображения: Удалить", texts_img == ["Удалить"])
+
+old_rect = WI.blocks[iimg].rect
+new_rect = pymupdf.Rect(200, 140, 260, 180)  # PDF-координаты
+itemI.moveBy(round((new_rect.x0 - old_rect.x0) * 2.0),
+             round((new_rect.y0 - old_rect.y0) * 2.0))
+WI.commit_move(iimg, new_rect)  # то же, что делает mouseReleaseEvent
+moved_img = [b for b in WI.blocks if isinstance(b, ImageBlock)]
+check("IMG. перемещено: блок на новом месте",
+      len(moved_img) == 1 and abs(moved_img[0].rect.x0 - new_rect.x0) < 1
+      and abs(moved_img[0].rect.y0 - new_rect.y0) < 1)
+infos = WI.doc.doc[0].get_image_info(xrefs=True)
+check("IMG. старое место больше не содержит изображение",
+      len(infos) == 1 and abs(infos[0]["bbox"][0] - new_rect.x0) < 1
+      and abs(infos[0]["bbox"][1] - new_rect.y0) < 1)
+check("IMG. текст не пострадал при перемещении",
+      "Text near image" in WI.doc.doc[0].get_text())
+check("IMG. перемещение сделало документ dirty", WI._dirty is True)
+
+WI.delete_image_block(
+    next(i for i, b in enumerate(WI.blocks) if isinstance(b, ImageBlock)))
+check("IMG. удалено",
+      not any(isinstance(b, ImageBlock) for b in WI.blocks)
+      and WI.doc.doc[0].get_image_info() == [])
+check("IMG. текст жив после удаления",
+      "Text near image" in WI.doc.doc[0].get_text())
+WI.undo()
+check("IMG. undo восстановило изображение после удаления",
+      any(isinstance(b, ImageBlock) for b in WI.blocks))
+
+# Повторные перемещение и удаление (стабильность)
+iimg2 = next(i for i, b in enumerate(WI.blocks) if isinstance(b, ImageBlock))
+WI.commit_move(iimg2, pymupdf.Rect(120, 150, 180, 190))
+check("IMG. повторное перемещение",
+      any(isinstance(b, ImageBlock) and abs(b.rect.x0 - 120) < 1
+          and abs(b.rect.y0 - 150) < 1 for b in WI.blocks))
+WI.delete_image_block(
+    next(i for i, b in enumerate(WI.blocks) if isinstance(b, ImageBlock)))
+WI.delete_image_block(0)  # на текстовый блок не действует
+check("IMG. повторное удаление стабильно",
+      not any(isinstance(b, ImageBlock) for b in WI.blocks)
+      and "Text near image" in WI.doc.doc[0].get_text())
+WI.undo()
+WI.undo()
+check("IMG. undo после повторов вернуло изображение",
+      any(isinstance(b, ImageBlock) for b in WI.blocks))
+WI.close()
+
 # финальное закрытие: ответы уже заглушки (сброс правок без сохранения)
 WIN.close()
 

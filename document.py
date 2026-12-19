@@ -2,6 +2,7 @@
 import difflib
 import html as _html
 import os
+import re
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
@@ -54,6 +55,21 @@ class OcrBlock:
     size: float
     lines: list[pymupdf.Rect]
     style: dict = field(default_factory=dict)
+
+
+@dataclass
+class ImageBlock:
+    """Размещение изображения на странице. rect — бокс размещения в
+    координатах PDF; xref — объект изображения (0 у inline-изображений,
+    они не поддерживаются); width/height — размер в пикселях; source —
+    имя ресурса в /Resources/XObject (именно оно ищется в content-потоке
+    при перемещении/удалении)."""
+
+    rect: pymupdf.Rect
+    xref: int
+    width: int
+    height: int
+    source: str
 
 
 # Короткие зарезервированные имена Base-14: MuPDF считает метрики по-разному
@@ -262,7 +278,7 @@ class PdfDocument:
                 for j, s in enumerate(spans):
                     c = s["color"]
                     t = s["text"]
-                    if inv or s["font"].startswith(("EdF", "OcrF")):
+                    if inv or s["font"].startswith(("EdF", "OcrF", "FrF")):
                         t = t.replace("\xa0", " ")
                     if inv and j == len(spans) - 1:
                         # Хвостовые пробелы последнего спана — добивка
@@ -303,6 +319,89 @@ class PdfDocument:
                     continue
             out.append(block)
         return out
+
+    # -- изображения ------------------------------------------------------
+    def image_blocks(self, idx: int) -> list[ImageBlock]:
+        """Изображения страницы: размещения по get_image_info(xrefs=True),
+        размер в пикселях и имя ресурса — по get_images(full=True).
+        Inline-изображения (xref == 0) пропускаются."""
+        page = self.doc[idx]
+        names: dict[int, str] = {}
+        for row in page.get_images(full=True):
+            names.setdefault(row[0], row[7])
+        out: list[ImageBlock] = []
+        for info in page.get_image_info(xrefs=True):
+            xref = info.get("xref", 0)
+            if not xref:
+                continue
+            out.append(ImageBlock(
+                rect=pymupdf.Rect(info["bbox"]),
+                xref=xref,
+                width=info["width"],
+                height=info["height"],
+                source=names.get(xref, ""),
+            ))
+        return out
+
+    def move_image(self, idx: int, block: ImageBlock,
+                   target_rect: pymupdf.Rect) -> None:
+        """Переместить размещение изображения в target_rect: исходные
+        байты изображения, удаление текущего размещения, вставка на
+        новое место. Соседние изображения и текст не затрагиваются."""
+        self._atomic(lambda: self._move_image(idx, block, target_rect))
+
+    def _move_image(self, idx: int, block: ImageBlock,
+                    target_rect: pymupdf.Rect) -> None:
+        page = self.doc[idx]
+        info = self.doc.extract_image(block.xref)
+        self._remove_image_placements(page, block.xref)
+        target = pymupdf.Rect(target_rect)
+        if info["smask"]:
+            # Прозрачность: маска не входит в байты extract_image —
+            # вставляем через RGBA-Pixmap (image + SMask).
+            pix = pymupdf.Pixmap(self.doc, block.xref)
+            try:
+                mask = pymupdf.Pixmap(self.doc, info["smask"])
+                pix = pymupdf.Pixmap(pix, mask)
+            except Exception:
+                pass  # shortcut: нестандартная маска — вставим без альфы
+            page.insert_image(target, pixmap=pix, keep_proportion=False)
+        else:
+            page.insert_image(target, stream=info["image"],
+                              keep_proportion=False)
+
+    def delete_image(self, idx: int, block: ImageBlock) -> None:
+        """Удалить размещение изображения (сам объект остаётся в файле,
+        если на него нет других ссылок — безвредно)."""
+        self._atomic(
+            lambda: self._remove_image_placements(self.doc[idx], block.xref))
+
+    def _remove_image_placements(self, page, xref: int) -> None:
+        """Убрать все размещения изображения xref на странице: прямая
+        правка content-потоков страницы и Form XObject (не redaction) —
+        оператор `/Имя Do` вырезается, текст и другие изображения не
+        трогаются. Рекурсивно обходим вложенные Form XObject."""
+        names = [row[7] for row in page.get_images(full=True) if row[0] == xref]
+        if not names:
+            raise ValueError("Изображение отсутствует в ресурсах страницы")
+        page.clean_contents()  # консолидация в один поток — predictable
+        alt = b"|".join(re.escape(n.encode()) for n in names)
+        pat = re.compile(rb"/(?:%s)\s+Do" % alt)
+        forms = {row[1]: row[0] for row in page.get_xobjects()}
+        queue = list(page.get_contents()) + list(forms.values())
+        seen: set[int] = set()
+        while queue:
+            cx = queue.pop()
+            if cx in seen:
+                continue
+            seen.add(cx)
+            data = self.doc.xref_stream(cx)
+            if pat.search(data):
+                self.doc.update_stream(cx, pat.sub(b"", data))
+            for name, form_xref in forms.items():
+                if form_xref not in seen and re.search(
+                        rb"/" + re.escape(name.encode()) + rb"\s+Do", data):
+                    queue.append(form_xref)
 
     def embedded_font_names(self) -> list[str]:
         """Уникальные имена встроенных шрифтов документа (очищенные)."""
@@ -372,7 +471,13 @@ class PdfDocument:
         return out
 
     @staticmethod
-    def _check_redaction_collision(page, block: TextBlock) -> None:
+    def _collect_foreign_spans(page, block: TextBlock) -> list[dict]:
+        """Спаны ЧУЖОГО текста (не принадлежащие правленому блоку),
+        пересекающие rect блока: redaction по block.rect вырезает любой
+        текст, чей bbox пересекает прямоугольник, поэтому чужие спаны
+        сохраняются здесь и восстанавливаются после вставки нового текста
+        (_restore_foreign_spans). Собственные спаны блока не дублируются —
+        они исключаются счётчиком по (origin, шрифт, текст)."""
         own = Counter()
         for runs in block.line_runs or []:
             for run in runs:
@@ -380,6 +485,7 @@ class PdfDocument:
                 if len(origin) == 2:
                     own[(round(origin[0], 2), round(origin[1], 2),
                          run["font"], run["text"])] += 1
+        foreign: list[dict] = []
         for other in page.get_text("dict")["blocks"]:
             if other["type"] != 0:
                 continue
@@ -390,7 +496,7 @@ class PdfDocument:
                         continue
                     text = span["text"]
                     invisible = not span["char_flags"] & 0b11000
-                    if invisible or span["font"].startswith(("EdF", "OcrF")):
+                    if invisible or span["font"].startswith(("EdF", "OcrF", "FrF")):
                         text = text.replace("\xa0", " ")
                     if invisible:
                         text = text.rstrip()
@@ -400,14 +506,133 @@ class PdfDocument:
                     if own[key]:
                         own[key] -= 1
                         continue
-                    raise ValueError(
-                        "Правка отклонена: область блока пересекается с другим текстом")
+                    c = span["color"]
+                    foreign.append({
+                        "font": span["font"],
+                        "size": span["size"],
+                        "color": ((c >> 16 & 255) / 255, (c >> 8 & 255) / 255,
+                                  (c & 255) / 255),
+                        "origin": tuple(origin),
+                        "text": text,
+                        "invisible": invisible,
+                    })
+        return foreign
+
+    def _restore_foreign_spans(self, page, foreign: list[dict],
+                               font_buffers: dict[str, bytes]) -> None:
+        """Вставить чужие спаны, вырезанные redaction'ом области блока,
+        на их исходные baseline-позиции с исходным шрифтом, размером и
+        цветом. Встроенные шрифты — из буферов, снятых ДО redaction;
+        невидимые спаны (OCR-слой) возвращаются render_mode=3."""
+        if not foreign:
+            return
+        refs: dict[str, str | None] = {}
+        bufs: dict[str, bytes] = {}
+        fonts: dict[str, pymupdf.Font | None] = {}
+
+        def embedded_ref(name: str) -> str | None:
+            """refname восстановленного встроенного шрифта (вставляется
+            один раз) или None, если буфера нет / вставить не удалось."""
+            clean = _clean_font_name(name)
+            key = clean.lower()
+            if key in _BASE14:
+                return None
+            if key not in refs:
+                norm = key.replace(" ", "").replace("-", "")
+                buf = font_buffers.get(key) or font_buffers.get(norm)
+                if not buf:
+                    # Префиксный матч, начертание должно совпадать
+                    # (как в _set_text.emb_ref).
+                    def face(s: str) -> tuple:
+                        return ("bold" in s, "italic" in s or "oblique" in s)
+                    for k, b in font_buffers.items():
+                        if (k.startswith(norm) or norm.startswith(k)) \
+                                and face(k) == face(norm):
+                            buf = b
+                            break
+                ref = None
+                if buf:
+                    ref = "FrF" + "".join(ch for ch in clean if ch.isalnum())[:32]
+                    try:
+                        page.insert_font(fontname=ref, fontbuffer=buf)
+                    except Exception:
+                        ref = None
+                    if ref:
+                        bufs[ref] = buf
+                refs[key] = ref
+            return refs[key]
+
+        for sp in foreign:
+            text = sp["text"]
+            if not text:
+                continue
+            name = sp["font"]
+            ref = embedded_ref(name)
+            mode = 3 if sp["invisible"] else 0
+            ok = False
+            if ref is not None:
+                font = fonts.get(ref)
+                if font is None:
+                    try:
+                        font = pymupdf.Font(fontbuffer=bufs[ref])
+                    except Exception:
+                        font = None
+                    fonts[ref] = font
+                if font is not None and all(font.has_glyph(ord(c)) for c in text):
+                    ok = page.insert_text(
+                        sp["origin"], text, fontname=ref, fontsize=sp["size"],
+                        color=sp["color"], render_mode=mode,
+                        encoding=pymupdf.TEXT_ENCODING_LATIN) >= 0
+            if not ok and text.isascii():
+                # Base-14 (или запасной вариант для встроенного без буфера)
+                ok = page.insert_text(
+                    sp["origin"], text, fontname=_base14_key(name),
+                    fontsize=sp["size"], color=sp["color"], render_mode=mode,
+                    encoding=pymupdf.TEXT_ENCODING_LATIN) >= 0
+            if not ok:
+                if sp["invisible"]:
+                    # Невидимый слой: htmlbox вставляется видимым — только
+                    # шрифт с поддержкой скрипта (как в _apply_ocr).
+                    font_name, buf = self._ocr_font(page, text, {})
+                    if buf:
+                        page.insert_font(fontname="OcrFRest", fontbuffer=buf)
+                        font_name = "OcrFRest"
+                    ok = page.insert_text(
+                        sp["origin"], text, fontname=font_name,
+                        fontsize=sp["size"], color=sp["color"],
+                        render_mode=3) >= 0
+                else:
+                    # Не-ASCII без встроенного шрифта: htmlbox в baseline
+                    # (тот же внутренний отступ Story, что в _set_text).
+                    size = sp["size"]
+                    ix, iy = _story_inset(size)
+                    x, y = sp["origin"]
+                    r_, g_, b_ = sp["color"]
+                    html = (f'<span style="white-space:pre;'
+                            f'font-size:{size:.1f}pt;'
+                            f'color:rgb({r_ * 255:.0f},{g_ * 255:.0f},'
+                            f'{b_ * 255:.0f});">'
+                            f'{_html.escape(text, quote=False)}</span>')
+                    box = pymupdf.Rect(x - ix, y - iy, page.rect.x1,
+                                       y - iy + size * 2)
+                    for _ in range(4):
+                        rc = page.insert_htmlbox(box, html, scale_low=1.0)
+                        if not (isinstance(rc, tuple) and rc and rc[0] < 0):
+                            ok = True
+                            break
+                        box.x1 += 200
+                        box.y1 = min(box.y1 + 20, page.rect.y1)
+                    else:
+                        rc = page.insert_htmlbox(box, html, scale_low=0.0)
+                        ok = not (isinstance(rc, tuple) and rc and rc[0] < 0)
+            if not ok:
+                raise RuntimeError(
+                    "Не удалось восстановить перекрывающийся текст блока")
 
     def set_text(self, idx: int, block: TextBlock, new_text: str,
                  font_choice: str | None = None,
                  font_size: float | None = None,
                  insert_rect: pymupdf.Rect | None = None) -> None:
-        self._check_redaction_collision(self.doc[idx], block)
         self._atomic(lambda: self._set_text(
             idx, block, new_text, font_choice, font_size, insert_rect))
 
@@ -416,11 +641,17 @@ class PdfDocument:
                   font_size: float | None = None,
                   insert_rect: pymupdf.Rect | None = None) -> None:
         page = self.doc[idx]
+        # Чужие спаны в области блока — до redaction: они будут вырезаны
+        # и восстанавливаются после вставки нового текста.
+        foreign = self._collect_foreign_spans(page, block)
         font_names = {block.font}
         font_names.update(r["font"] for runs in block.line_runs or [] for r in runs)
+        font_names.update(sp["font"] for sp in foreign)
         if font_choice and font_choice.startswith("emb:"):
             font_names.add(font_choice[4:])
-        # Буферы шрифтов — до красакта (см. _page_font_buffers).
+        # Буферы шрифтов — до красакта (см. _page_font_buffers); сюда
+        # входят и шрифты чужих спанов: redaction может удалить ресурс
+        # шрифта вместе со всем его текстом.
         font_buffers = self._page_font_buffers(page, font_names)
         self._table_cache.pop(idx, None)
         # Redaction всегда по исходному прямоугольнику блока. Для блоков
@@ -436,6 +667,7 @@ class PdfDocument:
             graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
         )
         if not new_text:
+            self._restore_foreign_spans(page, foreign, font_buffers)
             return
 
         target = pymupdf.Rect(insert_rect) if insert_rect is not None else pymupdf.Rect(block.rect)
@@ -639,6 +871,9 @@ class PdfDocument:
                     html_line([r], y)
                 elif not explicit:
                     x = r["x"] + run_width(kind, refname, r["text"], size)
+
+        # Чужой текст восстанавливается после вставки нового — поверх.
+        self._restore_foreign_spans(page, foreign, font_buffers)
 
     def save_as(self, path: str) -> None:
         try:

@@ -40,7 +40,9 @@ from PyQt6.QtPrintSupport import (
 import pymupdf
 
 import ocr
-from document import PdfDocument, _base14_key, _clean_font_name
+from document import (
+    ImageBlock, PdfDocument, _base14_key, _clean_font_name,
+)
 
 THUMB_W = 120
 VIEW_ZOOM = 2.0
@@ -110,22 +112,33 @@ def load_ocr_config() -> ocr.OcrConfig:
 
 
 class BlockItem(QGraphicsRectItem):
-    """Рамка блока: выделение/перетаскивание, двойной клик — правка in-place."""
+    """Рамка блока: выделение/перетаскивание, двойной клик — правка in-place.
+    Для ImageBlock: перетаскивание и «Удалить» из контекстного меню."""
 
     def __init__(self, rect: QRectF, win: "MainWindow"):
         super().__init__(rect)
         self.win = win
         self._press = None
 
+    def _is_image(self) -> bool:
+        idx = self.data(0)
+        return (isinstance(idx, int) and 0 <= idx < len(self.win.blocks)
+                and isinstance(self.win.blocks[idx], ImageBlock))
+
     def mouseDoubleClickEvent(self, event) -> None:
+        if self._is_image():
+            return  # у изображения нет текстового редактора
         self.win.start_edit(self)
 
     def contextMenuEvent(self, event) -> None:
         menu = QMenu()
         idx = self.data(0)
-        menu.addAction("Копировать", lambda: self.win.copy_block_text(idx))
-        menu.addAction("Вырезать", lambda: self.win.cut_block_text(idx))
-        menu.addAction("Удалить", lambda: self.win.delete_block_text(idx))
+        if self._is_image():
+            menu.addAction("Удалить", lambda: self.win.delete_image_block(idx))
+        else:
+            menu.addAction("Копировать", lambda: self.win.copy_block_text(idx))
+            menu.addAction("Вырезать", lambda: self.win.cut_block_text(idx))
+            menu.addAction("Удалить", lambda: self.win.delete_block_text(idx))
         menu.exec(event.screenPos())
 
     def mousePressEvent(self, event) -> None:
@@ -768,12 +781,17 @@ class MainWindow(QMainWindow):
         self.set_block_controls_enabled(False)
         pix = self.doc.page_pixmap(self.page_idx, zoom=VIEW_ZOOM)
         self.scene.addPixmap(QPixmap.fromImage(pixmap_to_qimage(pix)))
-        self.blocks = self.doc.blocks(self.page_idx)
+        self.blocks = (self.doc.blocks(self.page_idx)
+                       + self.doc.image_blocks(self.page_idx))
         for n, b in enumerate(self.blocks):
             r = BlockItem(QRectF(b.rect.x0 * VIEW_ZOOM, b.rect.y0 * VIEW_ZOOM,
                                  b.rect.width * VIEW_ZOOM, b.rect.height * VIEW_ZOOM), self)
-            r.setPen(QPen(QColor(30, 90, 220, 160), 1))
-            r.setBrush(QColor(30, 90, 220, 30))
+            if isinstance(b, ImageBlock):
+                r.setPen(QPen(QColor(30, 150, 60, 160), 1))
+                r.setBrush(QColor(30, 150, 60, 30))
+            else:
+                r.setPen(QPen(QColor(30, 90, 220, 160), 1))
+                r.setBrush(QColor(30, 90, 220, 30))
             r.setFlag(QGraphicsRectItem.GraphicsItemFlag.ItemIsSelectable)
             r.setFlag(QGraphicsRectItem.GraphicsItemFlag.ItemIsMovable)
             r.setFlag(QGraphicsRectItem.GraphicsItemFlag.ItemSendsGeometryChanges)
@@ -792,6 +810,13 @@ class MainWindow(QMainWindow):
             self.set_block_controls_enabled(False)
             return
         b = self.blocks[items[0].data(0)]
+        if isinstance(b, ImageBlock):
+            self.selected = items[0].data(0)
+            self.info.setText(
+                f"Изображение {b.width}×{b.height} px "
+                f"(перетащить мышью, правая кнопка — удалить)")
+            self.set_block_controls_enabled(False)
+            return
         self.selected = items[0].data(0)
         self.info.setText(f"Шрифт: {b.font} · {b.size:g} pt (двойной клик — правка)")
         self.size_spin.setValue(b.size)
@@ -804,8 +829,10 @@ class MainWindow(QMainWindow):
 
     # -- правка in-place --------------------------------------------------
     def copy_block_text(self, idx: int) -> None:
-        """Текст блока (в т.ч. ячейки таблицы) в буфер обмена."""
-        if isinstance(idx, int) and 0 <= idx < len(self.blocks):
+        """Текст блока (в т.ч. ячейки таблицы) в буфер обмена.
+        ImageBlock текста не имеет — пропускается."""
+        if isinstance(idx, int) and 0 <= idx < len(self.blocks) \
+                and not isinstance(self.blocks[idx], ImageBlock):
             QApplication.clipboard().setText(self.blocks[idx].text)
 
     def _copy_selected(self) -> None:
@@ -819,8 +846,12 @@ class MainWindow(QMainWindow):
         self.delete_block_text(idx)
 
     def delete_block_text(self, idx: int) -> None:
-        """Удалить текст блока — та же правка через модель (undo — Ctrl+Z)."""
+        """Удалить текст блока — та же правка через модель (undo — Ctrl+Z).
+        Для изображения — удаление самого размещения (delete_image)."""
         if isinstance(idx, int) and 0 <= idx < len(self.blocks):
+            if isinstance(self.blocks[idx], ImageBlock):
+                self.delete_image_block(idx)
+                return
             self._submit(self.blocks[idx], "", None)
             self.selected = -1
 
@@ -851,6 +882,8 @@ class MainWindow(QMainWindow):
         idx = item.data(0)
         if not isinstance(idx, int) or not 0 <= idx < len(self.blocks):
             return
+        if isinstance(self.blocks[idx], ImageBlock):
+            return  # у изображения нет in-place правки
         self.cancel_edit()
         item.setSelected(True)
         self.overlay_idx = idx
@@ -1007,12 +1040,46 @@ class MainWindow(QMainWindow):
                             None if self.size_auto.isChecked()
                             else self.size_spin.value())
 
+    def _image_action(self, op) -> bool:
+        """Общая точка операций с изображением (перемещение/удаление):
+        undo-снимок, правка модели, перерисовка. При ошибке модели снимок
+        откатывается, dirty и поколение не меняются."""
+        self._snapshot()
+        try:
+            op()
+        except Exception as e:
+            self._undo_stack.pop()  # документ не изменился — снимок не нужен
+            self.select_page(self.page_idx)
+            QMessageBox.critical(self, "PDF Editor",
+                                 f"Ошибка операции с изображением:\n{e}")
+            return False
+        self._dirty = True
+        self._bump()
+        self.select_page(self.page_idx)
+        self._edited_pages.add(self.page_idx)
+        self._refresh_thumb(self.page_idx)
+        self.info.setText("Изменено (Ctrl+Z — отменить)")
+        return True
+
+    def delete_image_block(self, idx) -> None:
+        """Удалить изображение из контекстного меню (undo — Ctrl+Z)."""
+        if isinstance(idx, int) and 0 <= idx < len(self.blocks) \
+                and isinstance(self.blocks[idx], ImageBlock):
+            self._image_action(
+                lambda: self.doc.delete_image(self.page_idx, self.blocks[idx]))
+            self.selected = -1
+
     @_safe_slot
     def commit_move(self, idx, target: pymupdf.Rect) -> None:
-        """Перемещение мышью: фиксируется сразу, текст встаёт на новое место."""
+        """Перемещение мышью: фиксируется сразу, текст встаёт на новое место.
+        ImageBlock перемещается через модель (move_image)."""
         if not self.doc or not isinstance(idx, int) or not 0 <= idx < len(self.blocks):
             return
         old = self.blocks[idx]
+        if isinstance(old, ImageBlock):
+            self._image_action(
+                lambda: self.doc.move_image(self.page_idx, old, target))
+            return
         if self.overlay is not None:
             # Набранный текст не выбрасываем: применяем его до перемещения,
             # затем ищем сдвинутый блок заново (страница перерисована).

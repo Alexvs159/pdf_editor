@@ -537,7 +537,9 @@ class MainWindow(QMainWindow):
         self._render_thumb(i)
 
     @_safe_slot
-    def open_file_dialog(self) -> None:
+    def open_file_dialog(self, checked: bool = False) -> None:
+        # checked: QAction.triggered передаёт bool, а обёртка @_safe_slot
+        # (*args) не даёт PyQt усечь лишний аргумент.
         path, _ = QFileDialog.getOpenFileName(self, "Открыть PDF", "", "PDF (*.pdf)")
         if path:
             self.open_pdf(path)

@@ -895,6 +895,19 @@ check("IMG. undo после повторов вернуло изображени
       any(isinstance(b, ImageBlock) for b in WI.blocks))
 WI.close()
 
+# --- SLOT. слоты под @_safe_slot не падают от bool сигнала -----------------
+_getopen = QFileDialog.getOpenFileName
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (SAMPLE, ""))
+_errors_before = len(ERRORS)
+WIN.open_file_dialog(True)  # QAction.triggered(bool) передаёт bool в слот
+check("SLOT. open_file_dialog(True) не падает", len(ERRORS) == _errors_before)
+check("SLOT. документ открыт", WIN.doc is not None and WIN.doc.path == SAMPLE)
+_act_open = next(a for m in WIN.menuBar().actions() if (menu := m.menu())
+                 for a in menu.actions() if a.text() == "&Открыть…")
+_act_open.trigger()
+check("SLOT. triggered из меню не падает", len(ERRORS) == _errors_before)
+QFileDialog.getOpenFileName = _getopen
+
 # --- THEME. тёмная тема: экшен, переключение, QSettings --------------------
 _dark = next(a for m in WIN.menuBar().actions() if (menu := m.menu())
              for a in menu.actions() if a.text() == "&Тёмная тема")

@@ -1,7 +1,9 @@
-"""Self-check модели (без GUI): python test_document.py"""
+"""Self-check модели (без GUI): python tests/test_document.py"""
 import os
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 import pymupdf

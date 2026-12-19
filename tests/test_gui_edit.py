@@ -1,8 +1,10 @@
-"""GUI-смоки правки на канве. Запуск: QT_QPA_PLATFORM=offscreen .venv/bin/python test_gui_edit.py"""
+"""GUI-смоки правки на канве. Запуск: QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_gui_edit.py"""
 import os
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox

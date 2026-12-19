@@ -4,7 +4,7 @@ urlopen и redirect-политика подменяются; сеть не тр�
 Покрытие: схема ответа модели, матрица retry-статусов, кооперативная
 отмена, потолки чтения (ответ/ошибка/дедлайн), URL-политика,
 Authorization при редиректах, планирование кропов в run_page_ocr.
-Запуск: .venv/bin/python -m unittest -v test_ocr.py
+Запуск: .venv/bin/python -m unittest -v tests.test_ocr
 """
 
 import io

@@ -196,7 +196,7 @@ OpenAI-совместимый API (текст документа покидае�
 из workflow (`AppDir/` и `*.AppImage` в gitignore):
 
 ```bash
-git tag v1.0.0 && git push --tags
+git tag v1.0.0 && git push origin v1.0.0
 ```
 
 Ограничение: venv привязан к glibc сборочного раннера (`ubuntu-latest`) —

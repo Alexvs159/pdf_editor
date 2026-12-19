@@ -912,7 +912,6 @@ QFileDialog.getOpenFileName = _getopen
 _dark = next(a for m in WIN.menuBar().actions() if (menu := m.menu())
              for a in menu.actions() if a.text() == "&Тёмная тема")
 check("THEME. экшен тёмной темы существует", _dark is not None)
-was_dark = _dark.isChecked()
 _dark.setChecked(True)
 check("THEME. тёмная тема применена", theme.is_dark() and bool(app.styleSheet()))
 check("THEME. канва перекрашена",
@@ -925,7 +924,13 @@ _dark.setChecked(True)
 _dark.setChecked(False)
 check("THEME. повторный toggle не падает и завершается светлой",
       not theme.is_dark())
-_dark.setChecked(was_dark)
+check("THEME. шрифт интерфейса 14px", "font-size: 14px" in theme.stylesheet(False))
+# Тест не должен оставлять явный выбор: иначе системный автоподхват темы
+# перекрыт значением, записанным из смока.
+from PyQt6.QtCore import QSettings
+QSettings(*theme.THEME_SETTINGS).remove("dark")
+check("THEME. startup_dark без ключа = системная тема",
+      theme.startup_dark() == theme.system_dark())
 
 # --- PANEL. сворачивание панели миниатюр влево -----------------------------
 _sizes_before = WIN.split.sizes()

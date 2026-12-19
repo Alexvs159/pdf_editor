@@ -36,7 +36,7 @@ def _quiet_gtk_log() -> None:
 def main() -> None:
     _quiet_gtk_log()
     app = QApplication(sys.argv)
-    theme.apply_theme(app, theme.saved_dark())
+    theme.apply_theme(app, theme.startup_dark())
     path = sys.argv[1] if len(sys.argv) > 1 else None
     if not path:
         path, _ = QFileDialog.getOpenFileName(None, "Открыть PDF", "", "PDF (*.pdf)")

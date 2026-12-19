@@ -7,7 +7,7 @@
 темнеют: оверлей обязан совпадать с рендером страницы, а рамки лежат на ней.
 """
 from PyQt6.QtCore import QSettings
-from PyQt6.QtGui import QColor, QPalette
+from PyQt6.QtGui import QColor, QGuiApplication, QPalette
 from PyQt6.QtWidgets import QStyleFactory
 
 # Организация/приложение QSettings для темы (ключ "dark": bool).
@@ -75,7 +75,7 @@ def stylesheet(dark: bool) -> str:
     grip = _rgba(t["text"], 0.28)
     grip_hov = _rgba(t["text"], 0.45)
     return f"""
-* {{ font-size: 13px; }}
+* {{ font-size: 14px; }}
 
 QWidget {{ background: {t['bg']}; color: {t['text']}; }}
 QLabel, QCheckBox {{ background: transparent; }}
@@ -184,6 +184,23 @@ def apply_theme(app, dark: bool) -> None:
 
 def saved_dark() -> bool:
     return bool(QSettings(*THEME_SETTINGS).value("dark", False, type=bool))
+
+
+def system_dark() -> bool:
+    """Тёмная ли тема у системы (Qt 6.5+ colorScheme). На платформах без
+    поддержки (offscreen) — Unknown → светлая."""
+    from PyQt6.QtCore import Qt
+    scheme = QGuiApplication.styleHints().colorScheme()
+    return scheme == Qt.ColorScheme.Dark
+
+
+def startup_dark() -> bool:
+    """Тема на старте: явный выбор пользователя из QSettings перекрывает
+    систему; без выбора — подхватываем тему системы."""
+    s = QSettings(*THEME_SETTINGS)
+    if s.contains("dark"):
+        return bool(s.value("dark", False, type=bool))
+    return system_dark()
 
 
 def save_dark(dark: bool) -> None:
